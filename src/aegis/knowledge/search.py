@@ -50,6 +50,12 @@ STOP = frozenset(
     was we were what when where which who why will with you your
     al como con de del el en es esa ese eso esta este esto la las lo los mas
     me mi muy no nos o para pero por que se si sin su sus te tu un una uno y ya
+    da ir ha he ti hay hace hacer hecho desde entonces hasta mientras mucho
+    muchos muchas nuestra nuestro nuestras nuestros ahora solo solamente
+    tambien ademas puede pueden puedo quiero quieres quiere cual cuales
+    cuando donde ser sido estar estan sobre tal tan tampoco todos toda todas
+    quien quienes ver vez aunque bien cada tras veamos vale vamos antes
+    primero dar
     """.split()
 )
 
@@ -95,6 +101,23 @@ def _bag(item: Item, *, full_body: bool = False) -> Counter[str]:
     return bag
 
 
+def _hint_bag(item: Item) -> Counter[str]:
+    """Nombre y descripción solamente: lo que un hint puede igualar.
+
+    El cuerpo nunca cuenta en un hint, así que este bag se usa para
+    normalizar el modo hint por su propia longitud en vez de por la del
+    índice completo (que incluye el cuerpo).
+    """
+    bag: Counter[str] = Counter()
+    for weight, text in (
+        (NAME_WEIGHT, item.name.replace("-", " ").replace("_", " ")),
+        (DESCRIPTION_WEIGHT, item.description),
+    ):
+        for t in terms(text):
+            bag[t] += weight
+    return bag
+
+
 def _matches(globs: list[str], cwd: str) -> bool:
     here = PurePosixPath(cwd)
     places = [str(here), *(str(p) for p in here.parents)]
@@ -112,6 +135,15 @@ class _Kind:
         self.bags = [_bag(i, full_body=full_body) for i in items]
         self.lens = [sum(b.values()) for b in self.bags]
         self.avg = (sum(self.lens) / len(self.lens) or 1.0) if self.lens else 1.0
+        # hint_mode iguala solo nombre y descripción (sin el cuerpo), con su
+        # propia longitud para normalizar en vez de la del índice completo.
+        self.hint_bags = [_hint_bag(i) for i in items]
+        self.hint_lens = [sum(b.values()) for b in self.hint_bags]
+        self.hint_avg = (
+            (sum(self.hint_lens) / len(self.hint_lens) or 1.0)
+            if self.hint_lens
+            else 1.0
+        )
         df = Counter(t for b in self.bags for t in b)
         n = len(self.bags)
         self.idf = {t: math.log((n - d + 0.5) / (d + 0.5) + 1) for t, d in df.items()}
@@ -180,6 +212,7 @@ class Index:
         limit: int = 5,
         *,
         hintable_only: bool = False,
+        hint_mode: bool = False,
         cwd: str | None = None,
         query_vector: Vector | None = None,
     ) -> list[Hit]:
@@ -197,13 +230,23 @@ class Index:
             expired = item.expired(today)
             if hintable_only and (expired or item.status != "approved"):
                 continue
-            score = ix.score(i, q.intersection(bag)) if bag else 0.0
+            if hint_mode:
+                hbag = ix.hint_bags[i]
+                norm = K1 * (1 - B + B * ix.hint_lens[i] / ix.hint_avg)
+                score = sum(
+                    ix.idf[t] * hbag[t] * (K1 + 1) / (hbag[t] + norm)
+                    for t in sorted(q.intersection(hbag))
+                )
+            else:
+                score = ix.score(i, q.intersection(bag)) if bag else 0.0
             boosted = bool(cwd and item.paths and _matches(item.paths, cwd))
             if score > 0:
                 bm25[item.name] = score
             v = (self.vectors or {}).get(item.name) if fuse else None
             if v is not None and query_vector is not None:
-                near[item.name] = cosine(query_vector, v)
+                c = cosine(query_vector, v)
+                if not hint_mode or c >= 0.45:
+                    near[item.name] = c
             if item.name in bm25 or item.name in near:
                 held[item.name] = (item, expired, boosted)
         final = bm25

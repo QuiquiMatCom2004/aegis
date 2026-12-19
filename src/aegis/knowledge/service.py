@@ -259,7 +259,7 @@ class Knowledge:
             self.usage.prune(now)
         ix = self._now_index(principal)
         qv = self._query_vector_now(text) if ix.vectors is not None else None
-        kw = {"hintable_only": True, "cwd": cwd, "query_vector": qv}
+        kw = {"hintable_only": True, "cwd": cwd, "query_vector": qv, "hint_mode": True}
         skills = ix.rank(text, "skill", HINT_ITEMS, **kw)
         memories = ix.rank(text, "memory", HINT_ITEMS, **kw)
         ranks: dict[str, int] = {}
