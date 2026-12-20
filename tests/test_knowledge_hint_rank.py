@@ -52,8 +52,7 @@ def test_a_semantic_hit_below_045_does_not_hint():
         vectors=vectors,
     )
     hits = {
-        h.name
-        for h in ix.rank("deploy", "memory", 5, hint_mode=True, query_vector=qv)
+        h.name for h in ix.rank("deploy", "memory", 5, hint_mode=True, query_vector=qv)
     }
     assert hits == {"deploy-bot"}, hits
 
@@ -78,3 +77,37 @@ def test_explicit_search_keeps_low_cosine_hits():
     )
     hits = {h.name for h in ix.rank("deploy", "memory", 5, query_vector=qv)}
     assert hits == {"deploy-bot", "garden"}, hits
+
+
+def test_allowed_and_cosine_floor_together():
+    """allowed y el suelo de coseno del modo hint actúan juntos.
+
+    ``alpha`` pasa el filtro allowed y su coseno (1.0) supera el suelo: aparece.
+    ``beta`` pasa allowed pero su coseno (0.3) está bajo el suelo: no aparece.
+    ``gamma`` no pasa allowed aunque su coseno (1.0) es alto: no aparece.
+    """
+    qv = unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    vectors = {
+        "alpha": unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        "beta": unit([0.3, 0.953939, 0.0, 0.0, 0.0, 0.0]),
+        "gamma": unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    }
+    ix = Index(
+        [
+            mem("alpha", "Deploy the chat bot"),
+            mem("beta", "Water the tomatoes"),
+            mem("gamma", "Alpha beta gamma deploy"),
+        ],
+        vectors=vectors,
+    )
+
+    def allowed(kind: str, name: str) -> bool:
+        return name in ("alpha", "beta")
+
+    hits = {
+        h.name
+        for h in ix.rank(
+            "deploy", "memory", 5, hint_mode=True, query_vector=qv, allowed=allowed
+        )
+    }
+    assert hits == {"alpha"}, hits
