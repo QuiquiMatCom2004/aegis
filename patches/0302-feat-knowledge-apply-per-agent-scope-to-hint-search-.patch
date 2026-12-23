@@ -1,0 +1,618 @@
+From 14e67488ddb7c562ae867d8cebf8ed7e17bd2611 Mon Sep 17 00:00:00 2001
+From: Enrique Gonzalez <kikialeglez@gmail.com>
+Date: Sun, 20 Dec 2026 02:46:34 -0500
+Subject: [PATCH 3/5] feat(knowledge): apply per-agent scope to hint, search
+ and reads
+
+The knowledge: block now filters the may-be-relevant hint (before the cut
+to three), skill_search and memory_search, and refuses skill_read,
+skill_run, skill_tool and memory_read for out-of-scope items with
+out_of_scope (message naming kind, mode and patterns). A scope that
+cannot be computed fails closed with knowledge_scope_unavailable; never
+proceed unfiltered. Each session uses its own agent's block, no
+inheritance or meet. Adds config and knowledge help sections, a
+changelog fragment, and tests covering parse, the pre-cut hint filter,
+filtered searches, out-of-scope reads, the doctor row and the
+knowledge: {} regression.
+---
+ .../1112-knowledge-scope-per-agent.added.md   |  10 ++
+ src/aegis/help/config.md                      |  22 +++
+ src/aegis/help/knowledge.md                   |   9 ++
+ src/aegis/knowledge/search.py                 |  10 +-
+ src/aegis/knowledge/service.py                |  26 +++-
+ src/aegis/knowledge_ops.py                    |  61 +++++++-
+ src/aegis/registry.py                         |   9 +-
+ tests/test_knowledge_hint.py                  | 146 +++++++++++++++++-
+ tests/test_knowledge_scope_ops.py             | 116 ++++++++++++++
+ 9 files changed, 398 insertions(+), 11 deletions(-)
+ create mode 100644 changelog.d/1112-knowledge-scope-per-agent.added.md
+ create mode 100644 tests/test_knowledge_scope_ops.py
+
+diff --git a/changelog.d/1112-knowledge-scope-per-agent.added.md b/changelog.d/1112-knowledge-scope-per-agent.added.md
+new file mode 100644
+index 00000000..21ae8cef
+--- /dev/null
++++ b/changelog.d/1112-knowledge-scope-per-agent.added.md
+@@ -0,0 +1,10 @@
++- **Skills and memories can now be scoped per agent.** An agent's `knowledge:`
++  block in `.aegis.yaml` limits which of its own skills and memories appear
++  under its messages, in `skill_search` and `memory_search`, and in
++  `skill_read`, `skill_run`, `skill_tool` and `memory_read`, using `allow` or
++  `deny` over names or globs, plus `hint: false` to drop the "may be
++  relevant" block. Each session uses its own agent's block: there is no
++  inheritance or meet with the session that started it. It is a relevance
++  filter, not a security boundary, and it does not cover aegis's native
++  harness tools, workspace sources, or repository know-how.
++help: config#scope-an-agent
+diff --git a/src/aegis/help/config.md b/src/aegis/help/config.md
+index f29f1512..789abc27 100644
+--- a/src/aegis/help/config.md
++++ b/src/aegis/help/config.md
+@@ -353,6 +353,28 @@ its own agent's scope met with its starter's: a worker of `fair-work` that
+ `fair` enqueued cannot start workflows even if its own agent can. `aegis
+ doctor` shows an agent's scope on its row.
+ 
++An agent may also carry `knowledge:`, which limits which of its own skills
++and memories appear under its messages, in `skill_search` and
++`memory_search`, and in `skill_read`, `skill_run`, `skill_tool` and
++`memory_read`. Names or globs are given under `skills` and `memories` as
++`allow` or `deny` (one of them, not both), `none` allows nothing, a bare
++list in `skills` is an `allow`, and `hint: false` switches the "may be
++relevant" block off entirely. Each session uses its own agent's block:
++there is no inheritance or meet with the session that started it, and a
++spawn record without the block reads as unrestricted. Like `tools:`, this
++is not a security boundary — an agent with shell access can still read the
++skill and memory files — and it does not cover aegis's native tools,
++workspace sources, or repository know-how.
++
++```yaml
++agents:
++  operador:
++    knowledge:
++      hint: false                          # no "may be relevant" block
++      skills:   {allow: [read-only-investigation, verify-*]}
++      memories: {deny: ["user-*"]}
++```
++
+ ## Guard an agent or a queue
+ 
+ An agent or a queue may carry `quota:`, which holds its work back while the
+diff --git a/src/aegis/help/knowledge.md b/src/aegis/help/knowledge.md
+index d0f10ea0..578f5a75 100644
+--- a/src/aegis/help/knowledge.md
++++ b/src/aegis/help/knowledge.md
+@@ -292,6 +292,15 @@ so it uses the model only for text the model already read, and BM25
+ alone otherwise, while the model loads and on a message it has not seen.
+ The Knowledge view's search stays BM25, since it filters the list.
+ 
++An agent's `knowledge:` block (help_read config scope an agent) can limit
++which of its own skills and memories appear under its messages, in
++`skill_search` and `memory_search`, and in `skill_read`, `skill_run`,
++`skill_tool` and `memory_read`. Each session uses its own agent's block:
++there is no inheritance or meet with the session that started it. This is
++a relevance filter, not a security boundary — an agent with shell access
++can still read the skill and memory files — and it does not cover aegis's
++native harness tools, workspace sources, or repository know-how.
++
+ ## Skills
+ 
+ A skill is a procedure for one kind of task, in the SKILL.md format other
+diff --git a/src/aegis/knowledge/search.py b/src/aegis/knowledge/search.py
+index b0ab48cd..97878975 100644
+--- a/src/aegis/knowledge/search.py
++++ b/src/aegis/knowledge/search.py
+@@ -28,6 +28,7 @@ import math
+ import re
+ import unicodedata
+ from collections import Counter
++from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from datetime import date
+ from fnmatch import fnmatch
+@@ -215,10 +216,15 @@ class Index:
+         hint_mode: bool = False,
+         cwd: str | None = None,
+         query_vector: Vector | None = None,
++        allowed: Callable[[str, str], bool] | None = None,
+     ) -> list[Hit]:
+         """The best items of ``kind`` for ``query``, best first. Without
+         vectors, an item that shares no word with the query is never
+-        returned; with them, BM25 and cosine ranks are fused."""
++        returned; with them, BM25 and cosine ranks are fused.
++
++        ``allowed(kind, name)``, when given, is evaluated before scoring and
++        before the cut to ``limit``: items it refuses never rank.
++        """
+         ix = self._kinds[kind]
+         q = set(terms(query[:QUERY_CHARS]))
+         today = date.today()
+@@ -227,6 +233,8 @@ class Index:
+         near: dict[str, float] = {}
+         held: dict[str, tuple[Item, bool, bool]] = {}
+         for i, (item, bag) in enumerate(zip(ix.items, ix.bags)):
++            if allowed is not None and not allowed(kind, item.name):
++                continue
+             expired = item.expired(today)
+             if hintable_only and (expired or item.status != "approved"):
+                 continue
+diff --git a/src/aegis/knowledge/service.py b/src/aegis/knowledge/service.py
+index 92a0bf0d..28a4c0e0 100644
+--- a/src/aegis/knowledge/service.py
++++ b/src/aegis/knowledge/service.py
+@@ -37,6 +37,7 @@ from . import checks, hint, know_how
+ from .embed import Embedder, Loader, Vector, available, fastembed_loader
+ from .items import Item
+ from .links import LinkGraph, Neighbors
++from .scope import KnowledgeScope
+ from .search import QUERY_CHARS, CatalogHit, CatalogIndex, Index, text_of
+ from .store import Store
+ from .sources import Source, Sources, Snapshot
+@@ -249,10 +250,20 @@ class Knowledge:
+         return None
+ 
+     def hint_for(
+-        self, principal: str, session_id: str, text: str, cwd: str | None
++        self,
++        principal: str,
++        session_id: str,
++        text: str,
++        cwd: str | None,
++        scope: KnowledgeScope | None = None,
+     ) -> str:
+         """The hint block for a send of ``text``, or "" when nothing matches.
+-        Writes one ``hinted`` row per item shown, with its rank."""
++        Writes one ``hinted`` row per item shown, with its rank.
++
++        ``scope`` is the session's own agent's knowledge: block; its skills and
++        memories selectors filter the index before ranking and before the cut
++        to three, and a session without a block sees everything as before.
++        """
+         now = time.time()
+         if now - self._pruned > PRUNE_EVERY_S:
+             self._pruned = now
+@@ -260,8 +271,15 @@ class Knowledge:
+         ix = self._now_index(principal)
+         qv = self._query_vector_now(text) if ix.vectors is not None else None
+         kw = {"hintable_only": True, "cwd": cwd, "query_vector": qv, "hint_mode": True}
+-        skills = ix.rank(text, "skill", HINT_ITEMS, **kw)
+-        memories = ix.rank(text, "memory", HINT_ITEMS, **kw)
++
++        def allowed(kind: str, name: str) -> bool:
++            if scope is None or scope.any:
++                return True
++            sel = scope.skills if kind == "skill" else scope.memories
++            return sel is None or sel.matches(name)
++
++        skills = ix.rank(text, "skill", HINT_ITEMS, **kw, allowed=allowed)
++        memories = ix.rank(text, "memory", HINT_ITEMS, **kw, allowed=allowed)
+         ranks: dict[str, int] = {}
+         for hits in (skills, memories):
+             for rank, h in enumerate(hits, 1):
+diff --git a/src/aegis/knowledge_ops.py b/src/aegis/knowledge_ops.py
+index 735c269a..7a0a3796 100644
+--- a/src/aegis/knowledge_ops.py
++++ b/src/aegis/knowledge_ops.py
+@@ -64,6 +64,7 @@ from .journal.paths import place
+ from .monitors import iso_now
+ from .ops import Caller, OpError, Principal
+ from .scopes import check_name as check_scope_name
++from .knowledge.scope import out_of_scope
+ 
+ if TYPE_CHECKING:
+     from .app import App
+@@ -79,6 +80,30 @@ MAX_IMPORT_ITEMS = 50
+ NEVER_RECALLED_HINTS = 10
+ 
+ 
++def _in_scope(scope, kind: str, name: str) -> bool:
++    """Whether ``name`` of ``kind`` is in the session's knowledge scope. A
++    scope that cannot be computed fails closed: the item stays out."""
++    try:
++        return out_of_scope(scope, kind, name) is None
++    except Exception:
++        return False
++
++
++def _check_scope(scope, kind: str, name: str) -> None:
++    """Refuse with out_of_scope when ``name`` of ``kind`` is out of scope, and
++    with knowledge_scope_unavailable when the scope itself cannot be computed;
++    never proceed unfiltered."""
++    try:
++        msg = out_of_scope(scope, kind, name)
++    except Exception as e:
++        raise OpError(
++            "knowledge_scope_unavailable",
++            f"knowledge scope for {kind} {name!r} could not be computed: {e}",
++        ) from e
++    if msg is not None:
++        raise OpError("out_of_scope", msg)
++
++
+ class _Strict(BaseModel):
+     model_config = {"extra": "forbid"}
+ 
+@@ -661,7 +686,15 @@ def register_knowledge_ops(app: App) -> None:
+         owner = principal(caller)
+         ix = await kn.index(owner)
+         qv = await kn.query_vector(p.query) if ix.vectors is not None else None
+-        hits = ix.rank(p.query, "memory", p.limit, query_vector=qv)
++        s = agent_session(caller)
++        scope = s.spec.knowledge if s is not None else None
++        hits = ix.rank(
++            p.query,
++            "memory",
++            p.limit,
++            query_vector=qv,
++            allowed=lambda kind, name: _in_scope(scope, kind, name),
++        )
+         return {
+             "hits": [
+                 {
+@@ -680,6 +713,12 @@ def register_knowledge_ops(app: App) -> None:
+         """Read one or more memories in full, by name: the ones the hint on
+         your message names, or memory_search's hits."""
+         owner = principal(caller)
++        s = agent_session(caller)
++        scope = s.spec.knowledge if s is not None else None
++        # Validate every name against the scope before reading anything: the
++        # whole call is refused if any is out of scope.
++        for n in p.names:
++            _check_scope(scope, "memory", n)
+         items = [memory(owner, n) for n in p.names]
+         session = caller.log_id or ""
+         for it in items:
+@@ -830,7 +869,15 @@ def register_knowledge_ops(app: App) -> None:
+         skill_read."""
+         ix = await kn.index(principal(caller))
+         qv = await kn.query_vector(p.query) if ix.vectors is not None else None
+-        hits = ix.rank(p.query, "skill", p.limit, query_vector=qv)
++        s = agent_session(caller)
++        scope = s.spec.knowledge if s is not None else None
++        hits = ix.rank(
++            p.query,
++            "skill",
++            p.limit,
++            query_vector=qv,
++            allowed=lambda kind, name: _in_scope(scope, kind, name),
++        )
+         return {
+             "hits": [
+                 {
+@@ -891,6 +938,9 @@ def register_knowledge_ops(app: App) -> None:
+         files of its folder. With file, returns that one file instead, up to
+         1 MiB."""
+         owner = principal(caller)
++        s = agent_session(caller)
++        scope = s.spec.knowledge if s is not None else None
++        _check_scope(scope, "skill", p.name)
+         it = skill(owner, p.name)
+         files = kn.store.files(owner, p.name)
+         if p.file is not None and p.file != "SKILL.md":
+@@ -969,6 +1019,9 @@ def register_knowledge_ops(app: App) -> None:
+         code, stdout and stderr, each cut at 20,000 characters, and whether
+         it timed out. Needs a session with full permission."""
+         owner = principal(caller)
++        s = agent_session(caller)
++        scope = s.spec.knowledge if s is not None else None
++        _check_scope(scope, "skill", p.skill)
+         it = skill(owner, p.skill)
+         s = app.sessions.sessions.get(caller.log_id or "")
+         need_full(s, "a skill's script")
+@@ -1043,7 +1096,9 @@ def register_knowledge_ops(app: App) -> None:
+         20,000 characters. Needs a session with full permission."""
+         owner = principal(caller)
+         check_name(p.skill)
+-        s = app.sessions.sessions.get(caller.log_id or "")
++        s = agent_session(caller)
++        scope = s.spec.knowledge if s is not None else None
++        _check_scope(scope, "skill", p.skill)
+         need_full(s, "a skill's MCP server")
+         # A server running on the skill as it is now is called without
+         # reading the store; any other goes through the store and starts.
+diff --git a/src/aegis/registry.py b/src/aegis/registry.py
+index c193f593..1c692426 100644
+--- a/src/aegis/registry.py
++++ b/src/aegis/registry.py
+@@ -576,10 +576,17 @@ class Registry(Host):
+     def knowledge_hint(self, session: Session, text: str) -> str:
+         if self.knowledge is None or not hint.wanted(text):
+             return ""
++        scope = session.spec.knowledge
++        if not scope.hint:
++            return ""
+         # A hint is an extra: whatever breaks in it, the send still goes out.
+         try:
+             return self.knowledge.hint_for(
+-                self.principal_of(session), session.log_id, text, str(session.spec.cwd)
++                self.principal_of(session),
++                session.log_id,
++                text,
++                str(session.spec.cwd),
++                scope=scope,
+             )
+         except Exception as e:
+             cause = f"{type(e).__name__}: {e}"
+diff --git a/tests/test_knowledge_hint.py b/tests/test_knowledge_hint.py
+index da2aed57..ccb57ae6 100644
+--- a/tests/test_knowledge_hint.py
++++ b/tests/test_knowledge_hint.py
+@@ -8,9 +8,9 @@ from aegis.transcript.entries import split_notices
+ from aegis.transcript.store import read_store
+ 
+ from .conftest import until
+-from .knowledge_samples import mem
++from .knowledge_samples import mem, skill
++from .test_commands import app, make_app, send, spawn  # noqa: F401
+ from .one_person import BEN, ben_home, mu_world, recorded  # noqa: F401
+-from .test_commands import app, send, spawn  # noqa: F401
+ 
+ 
+ def hit(name, description):
+@@ -174,3 +174,145 @@ async def test_aegis_wakes_carry_no_hint_and_messages_from_people_do(app):  # no
+         await send(app, lid, text)
+         await until(lambda: len(sends(app, lid)) == i, what="the send")
+         assert ("may be relevant" in sends(app, lid)[-1]) == hinted, text
++
++
++async def _spawn(a, agent="scoped"):
++    return (await a.registry.call("session.spawn", {"agent": agent}))["log_id"]
++
++
++async def _scoped_app(tmp_path, fake_claude, knowledge: str):
++    """Boot an app whose single agent carries ``knowledge:``."""
++    root = tmp_path
++    (root / ".aegis.yaml").write_text(
++        "default_agent: scoped\nagents:\n  scoped:\n    harness: claude-code\n"
++        "    model: opus\n    effort: high\n    permission: full\n"
++        f"    knowledge: {knowledge}\n"
++    )
++    a = make_app(root, fake_claude)
++    await a.boot()
++    return a
++
++
++async def test_hint_false_gives_no_block(tmp_path, fake_claude):
++    a = await _scoped_app(tmp_path, fake_claude, "{hint: false}")
++    try:
++        await a.knowledge.store.save(
++            a.user, mem("bot-host", "the bot runs on host b"), "t"
++        )
++        lid = await _spawn(a)
++        await send(a, lid, "deploy the bot")
++        await until(lambda: sends(a, lid), what="the send")
++        assert "may be relevant" not in sends(a, lid)[-1]
++    finally:
++        await a.shutdown()
++
++
++async def test_allow_with_no_match_gives_no_block(tmp_path, fake_claude):
++    """A skill allow list that matches nothing yields no skills line, and with
++    no memories either there is no block."""
++    a = await _scoped_app(
++        tmp_path, fake_claude, "{skills: {allow: [nothing-like-this]}}"
++    )
++    try:
++        await a.knowledge.store.save(
++            a.user, skill("deploy-bot", "deploy the bot now"), "t"
++        )
++        await a.knowledge.refresh(a.user)
++        lid = await _spawn(a)
++        await send(a, lid, "deploy the bot")
++        await until(lambda: sends(a, lid), what="the send")
++        assert "may be relevant" not in sends(a, lid)[-1]
++    finally:
++        await a.shutdown()
++
++
++async def test_hint_filters_before_the_cut_to_three(tmp_path, fake_claude):
++    """Five well-matching memories are denied and three worse ones allowed:
++    the block names exactly the three allowed, proving the filter runs before
++    the cut to three (post-cut filtering would yield no block)."""
++    a = await _scoped_app(
++        tmp_path,
++        fake_claude,
++        "{memories: {allow: [low-one, low-two, low-three]}}",
++    )
++    try:
++        for name in ("high-one", "high-two", "high-three", "high-four", "high-five"):
++            await a.knowledge.store.save(a.user, mem(name, "deploy the bot now"), "t")
++        for name in ("low-one", "low-two", "low-three"):
++            await a.knowledge.store.save(
++                a.user, mem(name, "deploy mentioned once"), "t"
++            )
++        await a.knowledge.refresh(a.user)
++        lid = await _spawn(a)
++        s = a.sessions.sessions[lid]
++        await send(a, lid, "deploy the bot")
++        await until(
++            lambda: any(
++                "knowledge · may be relevant" in (e.get("md") or "")
++                for e in s.entries()
++            ),
++            what="the hint row",
++        )
++        text = sends(a, lid)[-1]
++        assert "may be relevant" in text, text
++        for name in ("low-one", "low-two", "low-three"):
++            assert name in text, text
++        for name in ("high-one", "high-two", "high-three", "high-four", "high-five"):
++            assert name not in text, text
++    finally:
++        await a.shutdown()
++
++
++async def test_hint_without_knowledge_block_is_unchanged(app, tmp_path, fake_claude):  # noqa: F811
++    """Regression: an agent with no knowledge: block hints exactly as on
++    origin/main (uses the shared app fixture, no scope)."""
++    lid = await spawn(app)
++    s = app.sessions.sessions[lid]
++    await app.knowledge.store.save(
++        app.user, mem("bot-host", "the bot runs on host b"), "t"
++    )
++    await send(app, lid, "deploy the bot")
++    await until(
++        lambda: any(
++            "knowledge · may be relevant" in (e.get("md") or "") for e in s.entries()
++        ),
++        what="the hint row",
++    )
++    assert "bot-host" in sends(app, lid)[-1]
++
++
++async def test_hint_block_bytes_identical_with_empty_knowledge_block(
++    tmp_path, fake_claude
++):
++    """Regression: an agent with ``knowledge: {}`` produces the same hint block
++    bytes as an agent with no ``knowledge:`` block at all (same input)."""
++    root = tmp_path
++    (root / ".aegis.yaml").write_text(
++        "default_agent: plain\nagents:\n  plain:\n    harness: claude-code\n"
++        "    model: opus\n    effort: high\n    permission: full\n  empty:\n"
++        "    harness: claude-code\n    model: opus\n    effort: high\n"
++        "    permission: full\n    knowledge: {}\n"
++    )
++    a = make_app(root, fake_claude)
++    await a.boot()
++    try:
++        await a.knowledge.store.save(
++            a.user, mem("bot-host", "the bot runs on host b"), "t"
++        )
++        await a.knowledge.refresh(a.user)
++
++        async def send_and_capture(agent: str):
++            lid = (await a.registry.call("session.spawn", {"agent": agent}))["log_id"]
++            s = a.sessions.sessions[lid]
++            await send(a, lid, "deploy the bot")
++            return lid, s
++
++        lid1, s1 = await send_and_capture("plain")
++        lid2, s2 = await send_and_capture("empty")
++        await until(
++            lambda: len(sends(a, lid1)) >= 1 and len(sends(a, lid2)) >= 1,
++            what="both sends",
++        )
++        assert sends(a, lid1)[-1] == sends(a, lid2)[-1]
++    finally:
++        await a.shutdown()
+diff --git a/tests/test_knowledge_scope_ops.py b/tests/test_knowledge_scope_ops.py
+new file mode 100644
+index 00000000..b2a6b61a
+--- /dev/null
++++ b/tests/test_knowledge_scope_ops.py
+@@ -0,0 +1,116 @@
++"""knowledge: scope per agent — searches and reads (#1112 v1).
++
++The agent's ``knowledge:`` block filters ``skill_search``/``memory_search`` and
++refuses ``skill_read``/``skill_run``/``skill_tool``/``memory_read`` for items
++outside the scope with ``out_of_scope``.
++"""
++
++import json
++
++import pytest
++
++from .knowledge_samples import mem, skill
++from .test_agents import World, mcp, turn
++
++
++def ok(said: str):
++    assert said.startswith("mcp ok: "), said
++    return json.loads(said.removeprefix("mcp ok: "))
++
++
++SCOPED = """\
++default_agent: scoped
++agents:
++  scoped:
++    harness: claude-code
++    model: opus
++    effort: high
++    permission: full
++    knowledge:
++      hint: false
++      skills: {allow: [release, verify-*]}
++      memories: {deny: [user-*]}
++"""
++
++
++@pytest.fixture
++async def scoped_world(tmp_path, fake_claude):
++    (tmp_path / ".aegis.yaml").write_text(SCOPED)
++    w = World(tmp_path, fake_claude)
++    await w.start()
++    await w.app.boot()
++    try:
++        yield w
++    finally:
++        await w.stop()
++
++
++async def _save_items(w):
++    for it in (
++        skill("release", "Cut a release", "1. bump\n2. tag\n"),
++        skill("verify-build", "Verify the build", "1. run tests\n"),
++        skill("deploy-bot", "Deploy the bot", "1. ship it\n"),
++        mem("admin", "The admin fact", "admin host x\n"),
++        mem("user-bot", "The bot host", "host b\n"),
++    ):
++        await w.app.knowledge.store.save(w.app.user, it, "t")
++    await w.app.knowledge.refresh(w.app.user)
++
++
++async def _spawn(w):
++    r = await w.app.registry.call("session.spawn", {"agent": "scoped"})
++    return w.app.sessions.sessions[r["log_id"]]
++
++
++async def test_memory_search_respects_deny(scoped_world):
++    w = scoped_world
++    await _save_items(w)
++    s = await _spawn(w)
++    hits = ok(await turn(s, mcp("memory_search", query="host")))
++    names = [h["name"] for h in hits["hits"]]
++    assert "admin" in names and "user-bot" not in names, names
++
++
++async def test_skill_search_respects_allow(scoped_world):
++    w = scoped_world
++    await _save_items(w)
++    s = await _spawn(w)
++    # "deploy" matches deploy-bot only, which is denied: no results.
++    hits = ok(await turn(s, mcp("skill_search", query="deploy")))
++    assert hits["hits"] == [], hits
++    # "build" matches verify-build, which is allowed.
++    hits = ok(await turn(s, mcp("skill_search", query="build")))
++    names = [h["name"] for h in hits["hits"]]
++    assert names == ["verify-build"], names
++
++
++async def test_memory_read_out_of_scope_refuses(scoped_world):
++    w = scoped_world
++    await _save_items(w)
++    s = await _spawn(w)
++    said = await turn(s, mcp("memory_read", names=["user-bot"]))
++    assert said.startswith("mcp error: out_of_scope"), said
++    assert "memory user-bot is outside this session's knowledge scope" in said
++    # in-scope still works
++    got = ok(await turn(s, mcp("memory_read", names=["admin"])))
++    assert "admin host x" in got["memories"][0]["text"]
++
++
++async def test_memory_read_all_validated_first(scoped_world):
++    w = scoped_world
++    await _save_items(w)
++    s = await _spawn(w)
++    said = await turn(s, mcp("memory_read", names=["admin", "user-bot"]))
++    assert said.startswith("mcp error: out_of_scope"), said
++
++
++async def test_skill_read_out_of_scope_refuses(scoped_world):
++    w = scoped_world
++    await _save_items(w)
++    s = await _spawn(w)
++    said = await turn(s, mcp("skill_read", name="deploy-bot"))
++    assert said.startswith("mcp error: out_of_scope"), said
++    assert "skill deploy-bot is outside this session's knowledge scope" in said
++    # in-scope still works
++    got = ok(await turn(s, mcp("skill_read", name="release")))
++    assert "1. bump" in got["text"]

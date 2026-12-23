@@ -1,0 +1,226 @@
+From f961f3db5a3399b63671ad434ddba06b14124a7a Mon Sep 17 00:00:00 2001
+From: Enrique Gonzalez <kikialeglez@gmail.com>
+Date: Sun, 20 Dec 2026 03:20:58 -0500
+Subject: [PATCH 4/5] fix(knowledge): doctor key, need_full guard, skill scope
+ tests, changelog name
+
+- Add knowledge to AGENT_KEYS so aegis doctor no longer warns per agent.
+- Keep skill_tool's need_full on the app session (caller may be non-agent);
+  compute knowledge scope separately.
+- Add skill_run and skill_tool out_of_scope tests.
+- Rename changelog fragment to knowledge-scope-per-agent (no issue yet).
+- Keep knowledge: in config write-back (AgentDoc) and settings.js control.
+---
+ ....md => knowledge-scope-per-agent.added.md} |  0
+ src/aegis/client/js/settings.js               | 21 ++++++++++++++-
+ src/aegis/config.py                           | 17 +++++++++++-
+ src/aegis/knowledge_ops.py                    |  5 ++--
+ tests/test_config_coverage.py                 |  3 ++-
+ tests/test_doctor.py                          | 26 +++++++++++++++++++
+ tests/test_knowledge_scope_ops.py             | 22 ++++++++++++++++
+ 7 files changed, 89 insertions(+), 5 deletions(-)
+ rename changelog.d/{1112-knowledge-scope-per-agent.added.md => knowledge-scope-per-agent.added.md} (100%)
+
+diff --git a/changelog.d/1112-knowledge-scope-per-agent.added.md b/changelog.d/knowledge-scope-per-agent.added.md
+similarity index 100%
+rename from changelog.d/1112-knowledge-scope-per-agent.added.md
+rename to changelog.d/knowledge-scope-per-agent.added.md
+diff --git a/src/aegis/client/js/settings.js b/src/aegis/client/js/settings.js
+index 81d768c9..b2486c01 100644
+--- a/src/aegis/client/js/settings.js
++++ b/src/aegis/client/js/settings.js
+@@ -1201,7 +1201,7 @@ export class Settings {
+       this.draw();
+     }, "link danger");
+     const fold = h("details", { className: "set-priming", open: !!a.priming }, h("summary", { textContent: a.priming ? "Priming" : "Add a priming" }), priming);
+-    card.append(name, h("div", { className: "picks" }, harness, effort, permission), casc, description, h("div", { className: "set-card-foot" }, fold, this.keepFold(a), this.mcpFold(a), this.scopeFold(a), this.quotaFold(a.quota, "agents.*.quota"), this.budgetFold(a), this.productFold(a), this.exitFold(a), star, del));
++    card.append(name, h("div", { className: "picks" }, harness, effort, permission), casc, description, h("div", { className: "set-card-foot" }, fold, this.keepFold(a), this.mcpFold(a), this.scopeFold(a), this.knowledgeFold(a), this.quotaFold(a.quota, "agents.*.quota"), this.budgetFold(a), this.productFold(a), this.exitFold(a), star, del));
+     if (isDefault) card.classList.add("is-default");
+     return card;
+   }
+@@ -1271,6 +1271,25 @@ export class Settings {
+     return fold;
+   }
+ 
++  // The agent's knowledge: block (knowledge/scope.py, #1112 v1), shown as the
++  // file has it; a save writes it back unchanged. It is edited in .aegis.yaml.
++  knowledgeFold(a) {
++    const k = a.knowledge || {};
++    const lines = [];
++    if (k.hint === false) lines.push(h("div", { className: "kv" }, h("span", { textContent: "hint" }), h("span", { textContent: "off" })));
++    for (const kind of ["skills", "memories"]) {
++      const sel = k[kind];
++      if (!sel) continue;
++      const mode = Object.keys(sel)[0];
++      const names = sel[mode] || [];
++      lines.push(h("div", { className: "kv" }, h("span", { textContent: kind }), h("span", { textContent: `${mode} ${names.join(", ") || "none"}` })));
++    }
++    if (!lines.length) return null;
++    const fold = h("details", { className: "set-priming set-knowledge" }, h("summary", { textContent: "Knowledge" }), ...lines, h("p", { className: "set-none", textContent: "Which of its own skills and memories its sessions may hint, search and read. Edit knowledge: in .aegis.yaml; help: config, Scope an agent." }));
++    fold.dataset.key = "agents.*.knowledge";
++    return fold;
++  }
++
+   // An agent's or queue's quota: block (guards.py, #1067), shown as the file
+   // has it, with a queue's max_pending; a save writes both back unchanged.
+   quotaFold(quota, key, maxPending) {
+diff --git a/src/aegis/config.py b/src/aegis/config.py
+index a3b21cce..b617bcef 100644
+--- a/src/aegis/config.py
++++ b/src/aegis/config.py
+@@ -79,7 +79,7 @@ NOT_PER_HOST = ("hosts",)
+ AGENT_KEYS = (
+     "harness", "provider", "model", "models", "effort", "permission", "priming", "description",
+     "keep_harness_tools", "exit", "mcp",
+-    "harness_tools", "isolated", "primer", "notices", "tools", "quota", "budget",
++    "harness_tools", "isolated", "primer", "notices", "tools", "knowledge", "quota", "budget",
+ )  # fmt: skip
+ QUEUE_KEYS = ("agent", "priority", "quiet", "quota", "max_pending", "description")
+ ATTEST_KEYS = ("server", "key", "commands")
+@@ -857,6 +857,9 @@ class AgentDoc(BaseModel):
+     # The budget: node as the file has it (budgets.py), whatever its shape:
+     # a save writes it back unchanged, a wrong one too; None: no budget:.
+     budget: Any = None
++    # The knowledge: block as the file has it (knowledge/scope.py), kept like
++    # tools so a save does not drop a block the reader refuses.
++    knowledge: dict = Field(default_factory=dict)
+ 
+ 
+ class QueueDoc(BaseModel):
+@@ -956,6 +959,7 @@ def doc_from(data: dict) -> ConfigDoc:
+             mcp=_mcp_raw(data, a.name),
+             **{k: getattr(a, k) for k in SWITCHES},
+             tools=_tools_raw(data, a.name),
++            knowledge=_knowledge_raw((data.get("agents") or {}).get(a.name)),
+             quota=_quota_raw((data.get("agents") or {}).get(a.name)),
+             budget=_budget_raw((data.get("agents") or {}).get(a.name)),
+         )
+@@ -1023,6 +1027,13 @@ def _tools_raw(data: dict, name: str) -> dict[str, list[str]]:
+     return {str(k): [str(n) for n in v] for k, v in raw.items() if isinstance(v, list)}
+ 
+ 
++def _knowledge_raw(node: object) -> dict:
++    """An agent's knowledge: block as the file has it, so a save writes it
++    back unchanged, a block the reader refuses too."""
++    raw = cast(dict, node).get("knowledge") if isinstance(node, dict) else None
++    return json.loads(json.dumps(raw)) if isinstance(raw, dict) else {}
++
++
+ def _quota_raw(node: object) -> dict:
+     """An agent's or queue's quota: block as the file has it, so a save
+     writes it back unchanged, a block the reader refuses too."""
+@@ -1626,6 +1637,10 @@ def _set_agent(node: CommentedMap, a: AgentDoc) -> None:
+         _put(node, "tools", a.tools)
+     else:
+         node.pop("tools", None)
++    if a.knowledge:
++        _put(node, "knowledge", a.knowledge)
++    else:
++        node.pop("knowledge", None)
+     if a.quota:
+         _put(node, "quota", a.quota)
+     else:
+diff --git a/src/aegis/knowledge_ops.py b/src/aegis/knowledge_ops.py
+index 7a0a3796..cbb06f9e 100644
+--- a/src/aegis/knowledge_ops.py
++++ b/src/aegis/knowledge_ops.py
+@@ -1096,8 +1096,9 @@ def register_knowledge_ops(app: App) -> None:
+         20,000 characters. Needs a session with full permission."""
+         owner = principal(caller)
+         check_name(p.skill)
+-        s = agent_session(caller)
+-        scope = s.spec.knowledge if s is not None else None
++        s = app.sessions.sessions.get(caller.log_id or "")
++        ag = agent_session(caller)
++        scope = ag.spec.knowledge if ag is not None else None
+         _check_scope(scope, "skill", p.skill)
+         need_full(s, "a skill's MCP server")
+         # A server running on the skill as it is now is called without
+diff --git a/tests/test_config_coverage.py b/tests/test_config_coverage.py
+index 69e250e0..5943bc0a 100644
+--- a/tests/test_config_coverage.py
++++ b/tests/test_config_coverage.py
+@@ -32,7 +32,7 @@ FULL = """\
+ default_agent: opus
+ exit_via: far
+ agents:
+-  opus: {exit: "off", harness: claude-code, model: opus, effort: high, permission: full, priming: Be brief., description: Complex implementation., keep_harness_tools: [Agent], mcp: [notes, phone], harness_tools: false, isolated: true, primer: false, notices: false, tools: {deny: [workflows], queues: [general], agents: [quick]}, quota: {claude: {weekly_all: {used: 80, projected: 90, stop: 97}}, on_closed: refuse, advice: File it.}, budget: [{usd: 2, per: session}, {tokens: 2000000, per: 24h}]}
++  opus: {exit: "off", harness: claude-code, model: opus, effort: high, permission: full, priming: Be brief., description: Complex implementation., keep_harness_tools: [Agent], mcp: [notes, phone], harness_tools: false, isolated: true, primer: false, notices: false, tools: {deny: [workflows], queues: [general], agents: [quick]}, knowledge: {hint: false, skills: {allow: [x]}, memories: {deny: [user-*]}}, quota: {claude: {weekly_all: {used: 80, projected: 90, stop: 97}}, on_closed: refuse, advice: File it.}, budget: [{usd: 2, per: session}, {tokens: 2000000, per: 24h}]}
+   quick: {harness: claude-code, models: [haiku, sonnet], effort: low, permission: read}
+ queues:
+   general: {agent: opus, description: General work., priority: 3, quiet: false, quota: {opencode-go: {weekly: pace}, on_closed: reject}, max_pending: 50}
+@@ -153,6 +153,7 @@ def paths(node: object, prefix: str = "") -> set[str]:
+             "usage.subscriptions",
+             "agents.*.tools",
+             "agents.*.quota",
++            "agents.*.knowledge",
+             "queues.*.quota",
+         ) or (p.startswith(("terminals.*.", "mcp.*.")) and p.count(".") == 2)
+         out |= {p} if leaf else paths(v, p)
+diff --git a/tests/test_doctor.py b/tests/test_doctor.py
+index dbf793ca..44e29980 100644
+--- a/tests/test_doctor.py
++++ b/tests/test_doctor.py
+@@ -379,6 +379,32 @@ def test_knowledge_in_use_without_git_warns(tmp_path, monkeypatch):
+     assert _knowledge(roots) == []
+ 
+ 
++async def test_doctor_reads_agent_knowledge_key(tmp_path, fake_claude, fake_opencode):
++    """knowledge: is a known agent key; no 'does not read' warning for it."""
++    text = GOOD.replace(
++        "  opus: {harness: claude-code, model: opus, effort: high, permission: full}",
++        "  opus: {harness: claude-code, model: opus, effort: high, permission: full, "
++        "knowledge: {skills: {allow: [x]}}}",
++    )
++    found = await run(tmp_path, text, fake_claude, fake_opencode)
++    assert [f for f in found if "does not read 'knowledge'" in f.message] == [], found
++
++
++async def test_doctor_rejects_unknown_knowledge_key(
++    tmp_path, fake_claude, fake_opencode
++):
++    """knowledge: {bogus: 1} still fails the agent parse from scope.py."""
++    text = GOOD.replace(
++        "  opus: {harness: claude-code, model: opus, effort: high, permission: full}",
++        "  opus: {harness: claude-code, model: opus, effort: high, permission: full, "
++        "knowledge: {bogus: 1}}",
++    )
++    found = await run(tmp_path, text, fake_claude, fake_opencode)
++    opus = at(found, "agents.opus")
++    assert opus and opus[0].level == "error", opus
++    assert "knowledge does not take 'bogus'" in opus[0].message, opus
++
++
+ async def test_a_failing_version_read_warns_unknown_and_still_lists_models(
+     tmp_path, fake_claude, fake_opencode, monkeypatch
+ ):
+diff --git a/tests/test_knowledge_scope_ops.py b/tests/test_knowledge_scope_ops.py
+index b2a6b61a..a3556743 100644
+--- a/tests/test_knowledge_scope_ops.py
++++ b/tests/test_knowledge_scope_ops.py
+@@ -114,3 +114,25 @@ async def test_skill_read_out_of_scope_refuses(scoped_world):
+     # in-scope still works
+     got = ok(await turn(s, mcp("skill_read", name="release")))
+     assert "1. bump" in got["text"]
++
++
++async def test_skill_run_out_of_scope_refuses(scoped_world):
++    w = scoped_world
++    await _save_items(w)
++    s = await _spawn(w)
++    said = await turn(s, mcp("skill_run", skill="deploy-bot", script="bump.py"))
++    assert said.startswith("mcp error: out_of_scope"), said
++    assert "skill deploy-bot is outside this session's knowledge scope" in said
++    # no usage marked, no script started
++    assert s.skill_runs == {}
++
++
++async def test_skill_tool_out_of_scope_refuses(scoped_world):
++    w = scoped_world
++    await _save_items(w)
++    s = await _spawn(w)
++    said = await turn(
++        s, f"/mcp skill_tool {json.dumps({'skill': 'deploy-bot', 'tool': 'run'})}"
++    )
++    assert said.startswith("mcp error: out_of_scope"), said
++    assert "skill deploy-bot is outside this session's knowledge scope" in said

@@ -1,0 +1,521 @@
+From 3de9e18091391e6cd9ffe23cd5df87db0846b983 Mon Sep 17 00:00:00 2001
+From: Enrique Gonzalez <kikialeglez@gmail.com>
+Date: Sun, 20 Dec 2026 02:43:57 -0500
+Subject: [PATCH 2/5] feat(knowledge): per-agent knowledge scope key, parsing
+ and persistence
+
+Add the knowledge: block to an agent in .aegis.yaml (skills and memories
+as allow or deny over globs, hint to switch the may-be-relevant block
+off), parsed by knowledge.scope and stored on Agent and SpawnSpec so
+each session keeps its own agent's block with no inheritance or meet.
+Old spawn records without the field read as unrestricted. aegis doctor
+shows the block on the agent's row. Nothing is applied to hints,
+searches or reads yet.
+---
+ src/aegis/agents.py           |  15 +++
+ src/aegis/doctor.py           |   6 ++
+ src/aegis/knowledge/scope.py  | 184 ++++++++++++++++++++++++++++++++++
+ src/aegis/session.py          |   8 ++
+ tests/test_knowledge_scope.py | 172 +++++++++++++++++++++++++++++++
+ 5 files changed, 385 insertions(+)
+ create mode 100644 src/aegis/knowledge/scope.py
+ create mode 100644 tests/test_knowledge_scope.py
+
+diff --git a/src/aegis/agents.py b/src/aegis/agents.py
+index 9b456a5a..fd67c54d 100644
+--- a/src/aegis/agents.py
++++ b/src/aegis/agents.py
+@@ -36,6 +36,11 @@ from .ops import OpError
+ from . import scopes
+ from .roots import CONFIG_FILE
+ from .scopes import Scope
++from .knowledge.scope import (
++    KnowledgeScope,
++    parse as _parse_knowledge,
++    form as _form_knowledge,
++)
+ from .web_agent.providers import PROVIDERS as WEB_PROVIDERS
+ from .session import SWITCHES, SpawnSpec
+ 
+@@ -94,6 +99,10 @@ class Agent:
+     # the file writes it; the scope that allows everything without one.
+     scope: Scope = scopes.ANY
+     tools: dict = field(default_factory=dict)
++    # What its sessions may know of their own skills and memories (knowledge/scope.py,
++    # v1); the block as the file writes it; no block means unrestricted.
++    knowledge: KnowledgeScope = KnowledgeScope()
++    knowledge_block: dict = field(default_factory=dict)
+     # Its quota guard (guards.py, #1067); None: unguarded.
+     guard: Guard | None = None
+     # Its spending caps (budgets.py, #1068); (): no cap.
+@@ -118,6 +127,7 @@ class Agent:
+             "has_priming": bool(self.priming),
+             **({"description": self.description} if self.description else {}),
+             **({"tools": self.tools} if self.tools else {}),
++            **({"knowledge": self.knowledge_block} if self.knowledge_block else {}),
+         }
+ 
+ 
+@@ -182,6 +192,7 @@ def _agent(name: str, raw: Any) -> Agent:
+     )
+     mcp_error = None if mcp_ok else "mcp must be a list of MCP server names"
+     scope, scope_error = scopes.parse(d.get("tools"))
++    knowledge, knowledge_error = _parse_knowledge(d.get("knowledge"))
+     guard, guard_error = guards.parse(d.get("quota"), AGENT_ACTIONS)
+     budget, budget_error = budgets.parse(d.get("budget"))
+     switches = {k: d.get(k, default) for k, default in SWITCHES.items()}
+@@ -204,6 +215,7 @@ def _agent(name: str, raw: Any) -> Agent:
+         or mcp_error
+         or switch_error
+         or scope_error
++        or knowledge_error
+         or guard_error
+         or budget_error,
+         models=models or ((values["model"],) if values["model"] else ()),
+@@ -214,6 +226,8 @@ def _agent(name: str, raw: Any) -> Agent:
+         notices=_flag(switches, "notices"),
+         scope=scope,
+         tools=scopes.form(d.get("tools")),
++        knowledge=knowledge,
++        knowledge_block=_form_knowledge(d.get("knowledge")),
+         guard=guard,
+         budget=budget,
+     )
+@@ -358,4 +372,5 @@ def resolve(
+         group=group,
+         owner=owner,
+         scope=agent.scope.meet(within),
++        knowledge=agent.knowledge,
+     )
+diff --git a/src/aegis/doctor.py b/src/aegis/doctor.py
+index ca347789..41da9617 100644
+--- a/src/aegis/doctor.py
++++ b/src/aegis/doctor.py
+@@ -49,6 +49,7 @@ from .ops import OpError
+ from .policy import McpServer
+ from .harness_versions import OUTSIDE, VERSION_TIMEOUT_S, judge
+ from .knowledge import embed
++from .knowledge.scope import describe as knowledge_describe
+ from .ranking import annotate, ranking
+ from .recap import load_recap
+ from .queues import LEGACY_QUEUE_KEYS
+@@ -366,6 +367,11 @@ def _agent(a: Agent, f: Found | None) -> list[Finding]:
+             row,
+             f"{a.harness} {a.model}, effort {a.effort}, permission {a.permission}"
+             + (f"; tools: {scopes.describe(a.tools)}" if a.tools else "")
++            + (
++                f"; knowledge: {knowledge_describe(a.knowledge_block)}"
++                if a.knowledge_block
++                else ""
++            )
+             + (
+                 f"; budget: {', '.join(c.describe() for c in a.budget)}"
+                 if a.budget
+diff --git a/src/aegis/knowledge/scope.py b/src/aegis/knowledge/scope.py
+new file mode 100644
+index 00000000..7f710605
+--- /dev/null
++++ b/src/aegis/knowledge/scope.py
+@@ -0,0 +1,184 @@
++"""The ``knowledge:`` block of an agent: which of its skills and memories a
++session may see in the hint, in searches and in reads (#1112 v1).
++
++An agent's ``knowledge:`` names ``skills`` and ``memories`` as ``allow`` or
++``deny`` over glob patterns, plus ``hint`` to switch the ``may be relevant``
++block off. Each session uses its own agent's block: no inheritance, no meet
++with its starter's, and old spawn records without it read as unrestricted.
++
++Patterns are compared with :func:`fnmatch.fnmatchcase` over the full item
++name. A pattern that matches nothing is not an error.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from fnmatch import fnmatchcase
++from typing import Any, Literal, cast
++
++_OK = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_*?[]!")
++
++Mode = Literal["allow", "deny"]
++
++
++def _valid_pattern(pattern: str) -> bool:
++    return bool(pattern) and all(c in _OK for c in pattern)
++
++
++@dataclass(frozen=True)
++class Selector:
++    """``allow`` or ``deny`` over glob patterns; ``matches`` names what passes."""
++
++    mode: Mode
++    patterns: tuple[str, ...] = field(default_factory=tuple)
++
++    def matches(self, name: str) -> bool:
++        """True when ``name`` is in scope: any pattern hits under allow, none
++        under deny. ``deny: []`` lets everything through; ``allow: []`` none."""
++        hit = any(fnmatchcase(name, p) for p in self.patterns)
++        return hit if self.mode == "allow" else not hit
++
++
++@dataclass(frozen=True)
++class KnowledgeScope:
++    """An agent's ``knowledge:``. None of it set means no restriction."""
++
++    hint: bool = True
++    skills: Selector | None = None
++    memories: Selector | None = None
++
++    @property
++    def any(self) -> bool:
++        return self.hint and self.skills is None and self.memories is None
++
++    def record(self) -> dict:
++        """The JSON-friendly form a spawn record keeps; ``{}`` unrestricted."""
++        if self.any:
++            return {}
++        out: dict = {}
++        if not self.hint:
++            out["hint"] = False
++        if self.skills is not None:
++            out["skills"] = {self.skills.mode: list(self.skills.patterns)}
++        if self.memories is not None:
++            out["memories"] = {self.memories.mode: list(self.memories.patterns)}
++        return out
++
++    @classmethod
++    def from_record(cls, d: dict | None) -> "KnowledgeScope":
++        """A scope read back from a spawn record; missing means unrestricted."""
++        return parse(d if isinstance(d, dict) else None)[0]
++
++
++def parse(raw: Any, where: str = "knowledge") -> tuple[KnowledgeScope, str | None]:
++    """An agent's ``knowledge:`` block, or the error that stops the agent.
++
++    ``where`` names the config route used in error messages, e.g.
++    ``agents.operador.knowledge``.
++    """
++    if raw is None:
++        return KnowledgeScope(), None
++    if not isinstance(raw, dict):
++        return KnowledgeScope(), f"{where} must be a map of hint, skills and memories"
++    extra = [k for k in raw if k not in ("hint", "skills", "memories")]
++    if extra:
++        parts = []
++        for k in extra:
++            if k == "know_how":
++                parts.append(
++                    f"{k} is reserved for upstream issue #1112, not supported yet"
++                )
++            else:
++                parts.append(f"{where} does not take {k!r}")
++        return KnowledgeScope(), "; ".join(parts)
++    hint = raw.get("hint", True)
++    if not isinstance(hint, bool):
++        return KnowledgeScope(), (
++            f"{where}.hint must be true or false, not {type(hint).__name__}"
++        )
++    skills, err = _selector(raw.get("skills"), f"{where}.skills", allow_bare=True)
++    if err:
++        return KnowledgeScope(), err
++    memories, err = _selector(
++        raw.get("memories"), f"{where}.memories", allow_bare=False
++    )
++    if err:
++        return KnowledgeScope(), err
++    return KnowledgeScope(hint=hint, skills=skills, memories=memories), None
++
++
++def _selector(
++    raw: Any, where: str, *, allow_bare: bool
++) -> tuple[Selector | None, str | None]:
++    if raw is None:
++        return None, None
++    if raw == "none":
++        return Selector("allow"), None
++    if isinstance(raw, list):
++        if not allow_bare:
++            return (
++                None,
++                f"{where} is a list; memory lists are tags in #1112; use allow or deny",
++            )
++        return _list_selector("allow", raw, where)
++    if isinstance(raw, dict):
++        if "allow" in raw and "deny" in raw:
++            return None, f"{where} takes allow or deny, not both"
++        key = "allow" if "allow" in raw else "deny" if "deny" in raw else None
++        if key is None:
++            return None, f"{where} needs allow or deny"
++        return _list_selector(key, raw[key], where)
++    return None, f"{where} must be none, a list, or a map of allow or deny"
++
++
++def _list_selector(
++    mode: Mode, names: Any, where: str
++) -> tuple[Selector | None, str | None]:
++    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
++        return None, f"{where}.{mode} must be a list of names"
++    patterns: list[str] = []
++    for i, p in enumerate(names):
++        name = cast(str, p)
++        if not _valid_pattern(name):
++            return None, (
++                f"{where}.{mode}[{i}] {name!r} is not a glob of lowercase, "
++                "digits, - and _"
++            )
++        patterns.append(name)
++    return Selector(mode, tuple(patterns)), None
++
++
++def form(raw: Any) -> dict:
++    """The block as the file writes it, for the agent's wire form; ``{}`` when
++    it has none or one parse refuses."""
++    if parse(raw)[1] is not None or not raw:
++        return {}
++    return dict(raw)
++
++
++def describe(raw: Any) -> str:
++    """One line for the agent's row in ``aegis doctor``; ``""`` without a
++    restriction."""
++    scope, err = parse(raw)
++    if err or scope.any:
++        return ""
++    parts: list[str] = []
++    if not scope.hint:
++        parts.append("hint off")
++    for kind, sel in (("skills", scope.skills), ("memories", scope.memories)):
++        if sel is not None:
++            parts.append(f"{kind} {sel.mode} {', '.join(sel.patterns) or 'none'}")
++    return "; ".join(parts)
++
++
++def out_of_scope(scope: KnowledgeScope | None, kind: str, name: str) -> str | None:
++    """The out_of_scope message for ``name`` of ``kind`` ("skill" or "memory"),
++    or None when it is in scope."""
++    if scope is None or scope.any:
++        return None
++    sel = scope.skills if kind == "skill" else scope.memories
++    if sel is None or sel.matches(name):
++        return None
++    what = "skill" if kind == "skill" else "memory"
++    patterns = ", ".join(sel.patterns) or "none"
++    return f"{what} {name} is outside this session's knowledge scope; {sel.mode} {patterns}"
+diff --git a/src/aegis/session.py b/src/aegis/session.py
+index 854b968c..8727fdd2 100644
+--- a/src/aegis/session.py
++++ b/src/aegis/session.py
+@@ -76,6 +76,7 @@ from .ops import OpError
+ from .policy import McpServer
+ from .park import TIMER_TOOLS
+ from .scopes import ANY as ANY_SCOPE, Scope
++from .knowledge.scope import KnowledgeScope
+ from .transcript.entries import EMPTY_STANDING, Fold, fold_records
+ from .transcript.store import Store, read_store
+ from .transcript.wire import wire, wire_ops
+@@ -336,6 +337,10 @@ class SpawnSpec:
+     # What the session may use (scopes.py, #1066): its agent's scope met with
+     # its starter's, fixed at spawn so editing the agent never widens it.
+     scope: Scope = ANY_SCOPE
++    # Its agent's knowledge: block (knowledge/scope.py, v1): what skills and
++    # memories its sends, searches and reads may name. Fixed at spawn so
++    # editing the agent never widens a running session; no block is open.
++    knowledge: KnowledgeScope = KnowledgeScope()
+     # The log id of the session that started this one without being its
+     # parent: a queue worker's enqueuer. spawned_by would make the worker a
+     # child in the tree.
+@@ -383,6 +388,8 @@ class SpawnSpec:
+                 d[k] = getattr(self, k)
+         if not self.scope.any:
+             d["scope"] = self.scope.record()
++        if not self.knowledge.any:
++            d["knowledge"] = self.knowledge.record()
+         if self.started_by:
+             d["started_by"] = self.started_by
+         return d
+@@ -413,6 +420,7 @@ class SpawnSpec:
+             tags=dict(d.get("tags") or {}),
+             **{k: bool(d.get(k, default)) for k, default in SWITCHES.items()},
+             scope=Scope.from_record(d.get("scope")),
++            knowledge=KnowledgeScope.from_record(d.get("knowledge")),
+             started_by=d.get("started_by"),
+         )
+ 
+diff --git a/tests/test_knowledge_scope.py b/tests/test_knowledge_scope.py
+new file mode 100644
+index 00000000..eaeb2653
+--- /dev/null
++++ b/tests/test_knowledge_scope.py
+@@ -0,0 +1,172 @@
++"""The ``knowledge:`` block of an agent (v1): parse, form, describe, match."""
++
++from pathlib import Path
++
++from aegis.agents import load_agents
++from aegis.doctor import _agent as doctor_row
++from aegis.knowledge.scope import (
++    KnowledgeScope,
++    describe,
++    form,
++    out_of_scope,
++    parse,
++)
++
++PRESET = "{harness: claude-code, model: opus, effort: high, permission: full}"
++
++
++def agent(tmp_path: Path, knowledge: str):
++    (tmp_path / ".aegis.yaml").write_text(
++        "agents:\n  a:\n    harness: claude-code\n    model: opus\n    effort: high\n"
++        f"    permission: full\n    knowledge: {knowledge}\n"
++    )
++    (a,) = load_agents(tmp_path)
++    return a
++
++
++# -- parse -------------------------------------------------------------------
++
++
++def test_parse_none_and_empty_are_unrestricted():
++    assert parse(None)[0].any
++    assert parse({})[0].any
++
++
++def test_parse_hint_skills_memories():
++    s, err = parse(
++        {
++            "hint": False,
++            "skills": {"allow": ["read-only-investigation", "verify-*"]},
++            "memories": {"deny": ["user-*"]},
++        }
++    )
++    assert err is None
++    assert s.hint is False
++    assert s.skills.matches("read-only-investigation")
++    assert s.skills.matches("verify-this")
++    assert not s.skills.matches("other")
++    assert s.memories.matches("admin")
++    assert not s.memories.matches("user-bot")
++
++
++def test_parse_none_selector_means_allow_all():
++    s, err = parse({"skills": "none", "memories": "none"})
++    assert err is None
++    assert not s.skills.matches("anything")
++    assert not s.memories.matches("anything")
++
++
++def test_parse_skills_bare_list_is_allow():
++    s, err = parse({"skills": ["a", "b"]})
++    assert err is None
++    assert s.skills.mode == "allow"
++    assert s.skills.matches("a") and s.skills.matches("b")
++
++
++def test_parse_memories_bare_list_is_an_error(tmp_path):
++    a = agent(tmp_path, "{memories: [user-a]}")
++    assert a.error and "memory lists are tags in #1112" in a.error
++
++
++def test_parse_allow_and_deny_together_is_an_error(tmp_path):
++    a = agent(tmp_path, "{skills: {allow: [a], deny: [b]}}")
++    assert a.error and "takes allow or deny, not both" in a.error
++
++
++def test_parse_hint_must_be_bool(tmp_path):
++    a = agent(tmp_path, "{hint: yes}")
++    assert a.error and "must be true or false" in a.error
++
++
++def test_parse_unknown_key_errors(tmp_path):
++    a = agent(tmp_path, "{know_how: false}")
++    assert a.error and "reserved for upstream issue #1112" in a.error
++    a = agent(tmp_path, "{extra: 1}")
++    assert a.error and "does not take 'extra'" in a.error
++
++
++def test_parse_pattern_must_be_lowercase_glob(tmp_path):
++    a = agent(tmp_path, "{skills: {allow: ['A/b']}}")
++    assert a.error and "skills.allow[0]" in a.error
++
++
++# -- form / describe ---------------------------------------------------------
++
++
++def test_form_round_trips_and_empty_is_braces():
++    assert form({"hint": False, "skills": {"allow": ["a"]}}) == {
++        "hint": False,
++        "skills": {"allow": ["a"]},
++    }
++    assert form(None) == {}
++    assert form({}) == {}
++
++
++def test_describe_line():
++    assert (
++        describe(
++            {
++                "hint": False,
++                "skills": {"allow": ["a", "b"]},
++                "memories": {"deny": ["user-*"]},
++            }
++        )
++        == "hint off; skills allow a, b; memories deny user-*"
++    )
++    assert describe({}) == ""
++    assert describe(None) == ""
++
++
++# -- matches / out_of_scope --------------------------------------------------
++
++
++def test_out_of_scope_none_and_any_are_none():
++    assert out_of_scope(None, "skill", "x") is None
++    assert out_of_scope(KnowledgeScope(), "skill", "x") is None
++
++
++def test_out_of_scope_deny_and_allow():
++    s, _ = parse({"skills": {"deny": ["bad"]}, "memories": {"allow": ["good"]}})
++    assert out_of_scope(s, "skill", "bad") is not None
++    assert out_of_scope(s, "skill", "good") is None
++    assert out_of_scope(s, "memory", "good") is None
++    assert out_of_scope(s, "memory", "else") is not None
++
++
++def test_out_of_scope_message_names_kind_mode_and_patterns():
++    s, _ = parse({"skills": {"allow": ["read-only-investigation", "verify-*"]}})
++    msg = out_of_scope(s, "skill", "deploy-bot")
++    assert msg == (
++        "skill deploy-bot is outside this session's knowledge scope; "
++        "allow read-only-investigation, verify-*"
++    )
++    msg = out_of_scope(s, "memory", "user-bot")
++    assert msg is None  # no memories selector: open
++
++
++# -- regression -----------------------------------------------------------------
++
++
++def test_empty_block_is_identical_to_no_block():
++    """knowledge: {} and the absence of the block are the same: unrestricted."""
++    assert parse({})[0].any
++    s, _ = parse({})
++    assert s.hint is True and s.skills is None and s.memories is None
++    assert s.record() == {}
++    assert describe({}) == ""
++    assert describe(None) == ""
++    assert out_of_scope(s, "skill", "anything") is None
++    assert out_of_scope(s, "memory", "anything") is None
++
++
++def test_doctor_row_shows_knowledge(tmp_path):
++    a = agent(
++        tmp_path, "{hint: false, skills: {allow: [a, b]}, memories: {deny: [user-*]}}"
++    )
++    assert a.error is None
++    (row,) = doctor_row(a, None)
++    assert row.level == "ok"
++    assert (
++        row.message == "claude-code opus, effort high, permission full; "
++        "knowledge: hint off; skills allow a, b; memories deny user-*"
++    )

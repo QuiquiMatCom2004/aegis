@@ -1,0 +1,6 @@
+pr=sin-PR
+base=upstream bc88e071 (v2.22.0)
+tipo=personal
+origen=empresa/release-2.22.0-knowledge (lesli-Latitude-5400)
+nota=ajuste de la prueba de ranking de la release empresa 2.22.0 (sin cambio de versión)
+serie=bc88e071

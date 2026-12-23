@@ -1,0 +1,6 @@
+pr=sin-PR
+base=upstream bc88e071 (v2.22.0)
+tipo=personal
+origen=empresa/release-2.22.0-knowledge (lesli-Latitude-5400)
+nota=scope de conocimiento por agente (parte de empresa/release-2.22.0-knowledge)
+serie=bc88e071
