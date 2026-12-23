@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # Aplica los parches de patches/ sobre un checkout de aegis. Idempotente.
-#   ./apply.sh [--dir RUTA_CHECKOUT] [--check] [--prune]
+#   ./apply.sh [--dir RUTA_CHECKOUT] [--check] [--prune] [--status] [--build]
 #   (sin flags)  aplica en orden los parches que falten, con `git am --3way`
 #   --check      no toca nada: dice qué parche está aplicado, falta o no encaja
 #   --prune      lista los parches cuyo PR (en su .meta) ya está mergeado: bórralos de la rama
+#   --status     como --check, y además muestra la versión de aegis instalada y la base del checkout
+#   --build      aplica lo que falte y construye un wheel 2.22.0+empresa.<fecha> en DIR/dist/
+#                (EMPRESA_DATE=AAAAMMDD fija la fecha; necesita `uv`). No sube nada ni toca pyproject.toml
+#                al terminar. Un mismo wheel debe instalarse en todos los servidores (enlace trusted).
 # Un parche cuenta como aplicado si su `git patch-id --stable` ya está entre los
 # commits recientes del checkout. Si uno no encaja: `git am --abort`, dice cuál
 # y sale con código 1 sin dejar el árbol a medias.
 # Requisitos: git, un checkout limpio de aegis, user.name/user.email de git configurados.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-DIR="$PWD"; CHECK=0; PRUNE=0; DEPTH="${APPLY_DEPTH:-600}"
+DIR="$PWD"; CHECK=0; PRUNE=0; STATUS=0; BUILD=0; DEPTH="${APPLY_DEPTH:-600}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift;;
     --check) CHECK=1;;
     --prune) PRUNE=1;;
-    -h|--help) sed -n 2,11p "$0"; exit 0;;
+    --status) STATUS=1; CHECK=1;;
+    --build) BUILD=1;;
+    -h|--help) sed -n 2,16p "$0"; exit 0;;
     *) echo "argumento desconocido: $1" >&2; exit 2;;
   esac
   shift
@@ -44,6 +50,11 @@ if [ "$CHECK" = 0 ] && [ -n "$(git -C "$DIR" status --porcelain --untracked-file
   echo "el árbol de $DIR tiene cambios sin commit: limpia antes de aplicar" >&2; exit 2
 fi
 git -C "$DIR" am --show-current-patch >/dev/null 2>&1 && { echo "hay un git am a medias en $DIR" >&2; exit 2; }
+
+if [ "$STATUS" = 1 ]; then
+  echo "aegis instalado: $(command -v aegis >/dev/null 2>&1 && aegis --version 2>&1 | head -1 || echo 'no hay comando aegis')"
+  echo "checkout $DIR: $(git -C "$DIR" rev-parse --short HEAD) $(git -C "$DIR" log -1 --format=%s | cut -c1-60)"
+fi
 
 # patch-ids de lo ya presente
 PRESENT=$(mktemp); trap 'rm -f "$PRESENT"' EXIT
@@ -73,3 +84,16 @@ for p in "${PATCHES[@]}"; do
   rm -f "$PRESENT.err"
 done
 echo "total ${#PATCHES[@]}: $applied ya estaban, $todo faltaban, $done_ aplicados ahora"
+
+if [ "$BUILD" = 1 ] && [ "$CHECK" = 0 ]; then
+  command -v uv >/dev/null 2>&1 || { echo "--build necesita uv" >&2; exit 2; }
+  base=$(sed -n 's/^version = "\([^"+]*\).*/\1/p' "$DIR/pyproject.toml" | head -1)
+  [ -n "$base" ] || { echo "no encuentro la versión en $DIR/pyproject.toml" >&2; exit 2; }
+  ver="$base+empresa.${EMPRESA_DATE:-$(date +%Y%m%d)}"
+  sed -i "0,/^version = \".*\"/s//version = \"$ver\"/" "$DIR/pyproject.toml"
+  rc=0; (cd "$DIR" && uv build --wheel --out-dir dist >/dev/null) || rc=$?
+  git -C "$DIR" checkout -- pyproject.toml
+  [ "$rc" = 0 ] || { echo "uv build falló (código $rc)" >&2; exit "$rc"; }
+  w=$(ls -t "$DIR"/dist/*.whl | head -1)
+  echo "wheel: $w"; echo "sha256: $(sha256sum "$w" | cut -d' ' -f1)"
+fi
