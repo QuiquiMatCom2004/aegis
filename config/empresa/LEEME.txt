@@ -1,0 +1,10 @@
+Aegis 2.22.0+empresa.20261219 para el PC de Enrique
+===================================================
+1) Descomprime y entra:    tar xzf aegis-empresa.tar.gz && cd aegis-empresa
+2) Solo comprobar:         ./instalar-aegis-propio.sh --dry-run
+3) Instalar (escribe SI):  ./instalar-aegis-propio.sh
+
+Lánzalo desde una terminal normal, NO desde una sesión de aegis (el reinicio la mataría).
+Hazlo a la vez que en el otro equipo (lesli-Latitude-5400): un 2.22.0 y esta versión no mantienen el enlace.
+Si algo falla, el script vuelve solo a la versión anterior (copia en ~/aegis-backup-*).
+No pulses «Update» en la web de aegis después: bajaría la versión de PyPI sobre esta.

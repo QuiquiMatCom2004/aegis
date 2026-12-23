@@ -1,0 +1,39 @@
+From 7235799304c62428247f7d063ed9779ff6200c13 Mon Sep 17 00:00:00 2001
+From: Kiki <kikialeglez@gmail.com>
+Date: Tue, 22 Dec 2026 21:33:32 -0500
+Subject: [PATCH 103/105] fix(local): restart a user service too, detached
+
+---
+ local/devin/aegis-devin-patch.sh | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/local/devin/aegis-devin-patch.sh b/local/devin/aegis-devin-patch.sh
+index 953d7840..310f93af 100755
+--- a/local/devin/aegis-devin-patch.sh
++++ b/local/devin/aegis-devin-patch.sh
+@@ -90,8 +90,20 @@ revert)
+   echo "parche revertido" ;;
+ *) echo "uso: patch|revert|status [--restart] [--dir RUTA]" >&2; exit 2 ;;
+ esac
++restart_aegis() {
++  if systemctl --user is-active --quiet aegis 2>/dev/null; then
++    # Servicio de usuario: reinicia en segundo plano y desligado, porque la
++    # sesión que lanza esto puede ser una de las que reinicia.
++    setsid -f bash -c 'sleep 3; systemctl --user restart aegis' >/dev/null 2>&1
++    echo "aegis (servicio de usuario) se reiniciará en 3 s"
++  elif systemctl is-active --quiet aegis 2>/dev/null; then
++    sudo systemctl restart aegis; sleep 2; systemctl is-active aegis
++  else
++    echo "no encuentro el servicio aegis (ni de usuario ni de sistema): reinícialo a mano" >&2
++  fi
++}
+ if [ "$RESTART" = 1 ] && [ "$MODE" != status ]; then
+-  sudo systemctl restart aegis; sleep 2; systemctl is-active aegis
++  restart_aegis
+ else
+-  [ "$MODE" = status ] || echo "falta reiniciar aegis (sudo systemctl restart aegis) para que surta efecto"
++  [ "$MODE" = status ] || echo "falta reiniciar aegis (systemctl --user restart aegis, o sudo systemctl restart aegis) para que surta efecto"
+ fi
+-- 
+2.56.1
+

@@ -1,0 +1,159 @@
+From d290993d4d887bbb4b647391d6cf475d7a7acb21 Mon Sep 17 00:00:00 2001
+From: Kiki <kikialeglez@gmail.com>
+Date: Tue, 22 Dec 2026 20:54:46 -0500
+Subject: [PATCH 102/105] feat(local): installer and tar builder for the devin
+ patch
+
+---
+ local/devin/aegis-devin-patch.sh | 97 ++++++++++++++++++++++++++++++++
+ local/devin/build.sh             | 34 +++++++++++
+ 2 files changed, 131 insertions(+)
+ create mode 100755 local/devin/aegis-devin-patch.sh
+ create mode 100755 local/devin/build.sh
+
+diff --git a/local/devin/aegis-devin-patch.sh b/local/devin/aegis-devin-patch.sh
+new file mode 100755
+index 00000000..953d7840
+--- /dev/null
++++ b/local/devin/aegis-devin-patch.sh
+@@ -0,0 +1,97 @@
++#!/usr/bin/env bash
++# Parche local: el harness `devin` (driver ACP genérico) y su cuota por /usage.
++# Uso: aegis-devin-patch.sh patch|revert|status [--restart] [--dir RUTA_aegis]
++# Idempotente. Guarda copias *.devin-orig, no toca nada si algún hunk no encaja
++# (comprueba todo antes) y no reinicia aegis salvo con --restart (reiniciar corta
++# las sesiones en curso). Rompe los enlaces duros de uv: cada fichero se parchea
++# en una copia y se reemplaza, nunca en su sitio. Requiere `patch` (GNU).
++set -euo pipefail
++MODE="${1:-status}"; shift || true
++RESTART=0; DIR=""
++while [ $# -gt 0 ]; do
++  case "$1" in --restart) RESTART=1;; --dir) DIR="$2"; shift;; *) echo "arg desconocido: $1" >&2; exit 2;; esac
++  shift
++done
++HERE="$(cd "$(dirname "$0")" && pwd)"
++[ -d "$HERE/patches" ] && [ -d "$HERE/files" ] || { echo "faltan patches/ y files/ junto al script" >&2; exit 2; }
++if [ -z "$DIR" ]; then
++  A=$(command -v aegis || true); [ -n "$A" ] || A="$HOME/.local/bin/aegis"
++  PY="$(dirname "$(readlink -f "$A")")/python"
++  [ -x "$PY" ] || PY="$HOME/.local/share/uv/tools/aegis-harness/bin/python"
++  DIR=$("$PY" -c 'import aegis,os;print(os.path.dirname(aegis.__file__))')
++fi
++echo "aegis en: $DIR"
++MANIFEST="$DIR/.devin-patch-manifest"
++mapfile -t DIFFS < <(cd "$HERE/patches" && find . -name '*.diff' | sed 's|^\./||' | sort)
++mapfile -t NEWS < <(cd "$HERE/files" && find . -type f | sed 's|^\./||' | sort)
++
++# 0 aplicado, 1 aplicable, 2 no encaja
++state_of() {
++  local rel="${1%.diff}" d="$HERE/patches/$1" f="$DIR/${1%.diff}"
++  [ -f "$f" ] || return 2
++  if patch -R --dry-run -s -f "$f" < "$d" >/dev/null 2>&1; then return 0; fi
++  if patch --dry-run -s -f "$f" < "$d" >/dev/null 2>&1; then return 1; fi
++  return 2
++}
++count() { local a=0 b=0 c=0 s
++  for d in "${DIFFS[@]}"; do state_of "$d" && s=0 || s=$?
++    case $s in 0) a=$((a+1));; 1) b=$((b+1));; *) c=$((c+1)); echo "  no encaja: ${d%.diff}" >&2;; esac; done
++  echo "$a $b $c"; }
++news_present() { local n=0; for f in "${NEWS[@]}"; do [ -f "$DIR/$f" ] && n=$((n+1)); done; echo "$n"; }
++
++VER=$(python3 -I - "$DIR" <<'PY' 2>/dev/null || echo "?"
++import sys,glob,os
++d=os.path.dirname(sys.argv[1])
++m=glob.glob(os.path.join(d,"aegis_harness-*.dist-info"))
++print(os.path.basename(m[0])[len("aegis_harness-"):-len(".dist-info")] if m else "?")
++PY
++)
++echo "versión instalada: $VER"
++read -r APPLIED APPLICABLE BAD < <(count)
++NEW_OK=$(news_present)
++
++case "$MODE" in
++status)
++  if [ "$APPLIED" = "${#DIFFS[@]}" ] && [ "$NEW_OK" = "${#NEWS[@]}" ]; then echo "parcheado"
++  elif [ "$APPLIED" = 0 ] && [ "$NEW_OK" = 0 ] && [ "$BAD" = 0 ]; then echo "original (el parche se puede aplicar)"
++  elif [ "$BAD" != 0 ]; then echo "esta versión de aegis no coincide con el parche ($BAD ficheros)"; exit 1
++  else echo "parcial: $APPLIED/${#DIFFS[@]} parches y $NEW_OK/${#NEWS[@]} ficheros nuevos"; exit 1; fi
++  exit 0 ;;
++patch)
++  if [ "$APPLIED" = "${#DIFFS[@]}" ] && [ "$NEW_OK" = "${#NEWS[@]}" ]; then echo "ya estaba parcheado"
++  else
++    [ "$BAD" = 0 ] || { echo "esta versión de aegis no coincide: no se toca nada" >&2; exit 1; }
++    [ "$APPLIED" = 0 ] || { echo "estado parcial: haz revert antes" >&2; exit 1; }
++    for d in "${DIFFS[@]}"; do
++      f="$DIR/${d%.diff}"; [ -e "$f.devin-orig" ] || cp -p "$f" "$f.devin-orig"
++      t="$f.devin-tmp"; cp "$f" "$t"            # inodo nuevo: no toca la caché de uv
++      patch -s -f "$t" < "$HERE/patches/$d"; rm -f "$t.orig" "$t.rej"
++      mv -f "$t" "$f"
++    done
++    : > "$MANIFEST"
++    for n in "${NEWS[@]}"; do
++      mkdir -p "$(dirname "$DIR/$n")"; cp "$HERE/files/$n" "$DIR/$n.devin-tmp"; mv -f "$DIR/$n.devin-tmp" "$DIR/$n"
++      echo "$n" >> "$MANIFEST"
++    done
++    find "$DIR" -name '__pycache__' -path '*acp*' -prune -exec rm -rf {} + 2>/dev/null || true
++    echo "parche aplicado: ${#DIFFS[@]} ficheros parcheados, ${#NEWS[@]} nuevos"
++  fi ;;
++revert)
++  [ "$BAD" = 0 ] || { echo "no encaja: no se revierte nada" >&2; exit 1; }
++  for d in "${DIFFS[@]}"; do
++    state_of "$d" && s=0 || s=$?
++    [ "$s" = 0 ] || continue
++    f="$DIR/${d%.diff}"; t="$f.devin-tmp"; cp "$f" "$t"
++    patch -R -s -f "$t" < "$HERE/patches/$d"; rm -f "$t.orig" "$t.rej"; mv -f "$t" "$f"
++    rm -f "$f.devin-orig"
++  done
++  if [ -f "$MANIFEST" ]; then while read -r n; do rm -f "$DIR/$n"; done < "$MANIFEST"
++    find "$DIR/acp" -depth -type d -empty -delete 2>/dev/null || true; rm -f "$MANIFEST"; fi
++  echo "parche revertido" ;;
++*) echo "uso: patch|revert|status [--restart] [--dir RUTA]" >&2; exit 2 ;;
++esac
++if [ "$RESTART" = 1 ] && [ "$MODE" != status ]; then
++  sudo systemctl restart aegis; sleep 2; systemctl is-active aegis
++else
++  [ "$MODE" = status ] || echo "falta reiniciar aegis (sudo systemctl restart aegis) para que surta efecto"
++fi
+diff --git a/local/devin/build.sh b/local/devin/build.sh
+new file mode 100755
+index 00000000..03bb96ba
+--- /dev/null
++++ b/local/devin/build.sh
+@@ -0,0 +1,34 @@
++#!/usr/bin/env bash
++# Construye aegis-devin-patch.tar.gz desde esta rama: un diff por fichero
++# modificado de src/aegis (respecto a upstream/main) y los ficheros nuevos tal cual.
++# Uso: local/devin/build.sh [SALIDA.tar.gz]   (desde cualquier sitio del repo)
++set -euo pipefail
++cd "$(git rev-parse --show-toplevel)"
++BASE=$(git merge-base upstream/main HEAD)
++OUT="$(realpath -m "${1:-aegis-devin-patch.tar.gz}")"
++W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
++S="$W/aegis-devin-patch"; mkdir -p "$S/patches" "$S/files"
++while IFS=$'\t' read -r st path; do
++  rel="${path#src/aegis/}"
++  case "$st" in
++    A) mkdir -p "$S/files/$(dirname "$rel")"; git show "HEAD:$path" > "$S/files/$rel" ;;
++    M) mkdir -p "$S/patches/$(dirname "$rel")"; git diff "$BASE" HEAD -- "$path" > "$S/patches/$rel.diff" ;;
++    *) echo "estado no soportado $st $path" >&2; exit 1 ;;
++  esac
++done < <(git diff --name-status "$BASE" HEAD -- src/aegis | grep -v '__pycache__')
++cp local/devin/aegis-devin-patch.sh "$S/"; chmod +x "$S/aegis-devin-patch.sh"
++cat > "$S/LEEME.txt" <<TXT
++aegis-devin-patch: harness \`devin\` (driver ACP) y cuota diaria/semanal por /usage.
++Generado de la rama $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD), base $(git rev-parse --short "$BASE").
++
++Instalar:   tar xzf aegis-devin-patch.tar.gz && cd aegis-devin-patch
++            ./aegis-devin-patch.sh status
++            ./aegis-devin-patch.sh patch [--restart]
++Revertir:   ./aegis-devin-patch.sh revert [--restart]
++
++Necesita: la CLI de Devin instalada (curl -fsSL https://cli.devin.ai/install.sh | sh)
++y una sesion iniciada (devin auth login). Si la version de aegis no coincide con
++el parche, el script no toca nada y lo dice. Despues: harness: devin en .aegis.yaml.
++TXT
++tar -C "$W" -czf "$OUT" aegis-devin-patch
++echo "$OUT: $(find "$S/patches" -name '*.diff' | wc -l) parches, $(find "$S/files" -type f | wc -l) nuevos"
+-- 
+2.56.1
+

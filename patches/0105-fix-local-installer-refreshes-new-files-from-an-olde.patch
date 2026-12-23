@@ -1,0 +1,66 @@
+From cd90451bebc99423e7d85b77f05d20813792a490 Mon Sep 17 00:00:00 2001
+From: Kiki <kikialeglez@gmail.com>
+Date: Tue, 22 Dec 2026 21:56:57 -0500
+Subject: [PATCH 105/105] fix(local): installer refreshes new files from an
+ older patch version
+
+---
+ local/devin/aegis-devin-patch.sh | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/local/devin/aegis-devin-patch.sh b/local/devin/aegis-devin-patch.sh
+index 310f93af..0b536def 100755
+--- a/local/devin/aegis-devin-patch.sh
++++ b/local/devin/aegis-devin-patch.sh
+@@ -38,6 +38,13 @@ count() { local a=0 b=0 c=0 s
+     case $s in 0) a=$((a+1));; 1) b=$((b+1));; *) c=$((c+1)); echo "  no encaja: ${d%.diff}" >&2;; esac; done
+   echo "$a $b $c"; }
+ news_present() { local n=0; for f in "${NEWS[@]}"; do [ -f "$DIR/$f" ] && n=$((n+1)); done; echo "$n"; }
++# Ficheros nuevos presentes pero distintos de los del parche (una versión anterior).
++news_stale() { local n=0; for f in "${NEWS[@]}"; do [ -f "$DIR/$f" ] && ! cmp -s "$HERE/files/$f" "$DIR/$f" && n=$((n+1)); done; echo "$n"; }
++install_news() { : > "$MANIFEST"
++  for n in "${NEWS[@]}"; do
++    mkdir -p "$(dirname "$DIR/$n")"; cp "$HERE/files/$n" "$DIR/$n.devin-tmp"; mv -f "$DIR/$n.devin-tmp" "$DIR/$n"
++    echo "$n" >> "$MANIFEST"
++  done; }
+ 
+ VER=$(python3 -I - "$DIR" <<'PY' 2>/dev/null || echo "?"
+ import sys,glob,os
+@@ -49,16 +56,19 @@ PY
+ echo "versión instalada: $VER"
+ read -r APPLIED APPLICABLE BAD < <(count)
+ NEW_OK=$(news_present)
++STALE=$(news_stale)
+ 
+ case "$MODE" in
+ status)
+-  if [ "$APPLIED" = "${#DIFFS[@]}" ] && [ "$NEW_OK" = "${#NEWS[@]}" ]; then echo "parcheado"
++  if [ "$APPLIED" = "${#DIFFS[@]}" ] && [ "$NEW_OK" = "${#NEWS[@]}" ] && [ "$STALE" != 0 ]; then echo "parcheado, con $STALE fichero(s) nuevo(s) de una versión anterior (patch los actualiza)"
++  elif [ "$APPLIED" = "${#DIFFS[@]}" ] && [ "$NEW_OK" = "${#NEWS[@]}" ]; then echo "parcheado"
+   elif [ "$APPLIED" = 0 ] && [ "$NEW_OK" = 0 ] && [ "$BAD" = 0 ]; then echo "original (el parche se puede aplicar)"
+   elif [ "$BAD" != 0 ]; then echo "esta versión de aegis no coincide con el parche ($BAD ficheros)"; exit 1
+   else echo "parcial: $APPLIED/${#DIFFS[@]} parches y $NEW_OK/${#NEWS[@]} ficheros nuevos"; exit 1; fi
+   exit 0 ;;
+ patch)
+-  if [ "$APPLIED" = "${#DIFFS[@]}" ] && [ "$NEW_OK" = "${#NEWS[@]}" ]; then echo "ya estaba parcheado"
++  if [ "$APPLIED" = "${#DIFFS[@]}" ] && [ "$NEW_OK" = "${#NEWS[@]}" ]; then
++    if [ "$STALE" != 0 ]; then install_news; echo "actualizados $STALE fichero(s) nuevo(s)"; else echo "ya estaba parcheado"; fi
+   else
+     [ "$BAD" = 0 ] || { echo "esta versión de aegis no coincide: no se toca nada" >&2; exit 1; }
+     [ "$APPLIED" = 0 ] || { echo "estado parcial: haz revert antes" >&2; exit 1; }
+@@ -68,11 +78,7 @@ patch)
+       patch -s -f "$t" < "$HERE/patches/$d"; rm -f "$t.orig" "$t.rej"
+       mv -f "$t" "$f"
+     done
+-    : > "$MANIFEST"
+-    for n in "${NEWS[@]}"; do
+-      mkdir -p "$(dirname "$DIR/$n")"; cp "$HERE/files/$n" "$DIR/$n.devin-tmp"; mv -f "$DIR/$n.devin-tmp" "$DIR/$n"
+-      echo "$n" >> "$MANIFEST"
+-    done
++    install_news
+     find "$DIR" -name '__pycache__' -path '*acp*' -prune -exec rm -rf {} + 2>/dev/null || true
+     echo "parche aplicado: ${#DIFFS[@]} ficheros parcheados, ${#NEWS[@]} nuevos"
+   fi ;;
+-- 
+2.56.1
+

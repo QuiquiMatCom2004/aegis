@@ -1,0 +1,97 @@
+From 7657a439070e7de26c52e33e1ebdb6229fd13a1f Mon Sep 17 00:00:00 2001
+From: Kiki <kikialeglez@gmail.com>
+Date: Tue, 22 Dec 2026 21:40:27 -0500
+Subject: [PATCH 104/105] fix(local): devin quota retries once and logs why a
+ reading failed
+
+---
+ src/aegis/quota/devin.py  | 26 +++++++++++++++++++++-----
+ tests/test_quota_devin.py | 24 ++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/src/aegis/quota/devin.py b/src/aegis/quota/devin.py
+index ed2e8eac..1eea4116 100644
+--- a/src/aegis/quota/devin.py
++++ b/src/aegis/quota/devin.py
+@@ -16,6 +16,7 @@ The screen is text, so this is the one provider that depends on wording:
+ from __future__ import annotations
+ 
+ import fcntl
++import logging
+ import math
+ import os
+ import pty
+@@ -38,6 +39,8 @@ from .core import (
+     boot_clock,
+ )
+ 
++log = logging.getLogger("aegis.quota.devin")
++
+ DAY_S = 86400
+ WEEK_S = 7 * DAY_S
+ # The TUI takes a variable few seconds to draw its prompt; this bounds the wait.
+@@ -174,11 +177,24 @@ def read_token() -> str | None:
+ def fetch_usage(
+     bin: str, *, timeout: float = BOOT_S + READ_S, now: float | None = None
+ ) -> QuotaSnapshot:
+-    try:
+-        raw = _screen(bin, timeout)
+-    except OSError:
+-        raise QuotaError("unreachable") from None
+-    return parse_usage(raw, now=boot_clock() if now is None else now)
++    """Two attempts: the first TUI start after a server restart can lose to the
++    load of every session resuming. Each failure says why, in the log."""
++    last: QuotaError | None = None
++    for attempt in (1, 2):
++        try:
++            raw = _screen(bin, timeout)
++            return parse_usage(raw, now=boot_clock() if now is None else now)
++        except QuotaError as exc:
++            last = exc
++            log.warning(
++                "devin /usage attempt %d: %s (no windows on the screen)",
++                attempt,
++                exc.kind,
++            )
++        except OSError as exc:
++            last = QuotaError("unreachable")
++            log.warning("devin /usage attempt %d: unreachable (%s)", attempt, exc)
++    raise last or QuotaError("unreachable")
+ 
+ 
+ PROVIDER = QuotaProvider(
+diff --git a/tests/test_quota_devin.py b/tests/test_quota_devin.py
+index 5a0f6f6a..b39624be 100644
+--- a/tests/test_quota_devin.py
++++ b/tests/test_quota_devin.py
+@@ -91,3 +91,27 @@ def test_fetch_types_usage_on_a_pty_and_reads_the_screen(tmp_path):
+         ("weekly", 2.0),
+     ]
+     assert snap.source == "devin /usage · extra balance $12.50"
++
++
++def test_a_failed_first_screen_is_retried_once_and_logged(
++    tmp_path, caplog, monkeypatch
++):
++    from aegis.quota import devin
++
++    screens = iter(["Usage\n nothing here\n", RAW])
++    monkeypatch.setattr(devin, "_screen", lambda bin, timeout: next(screens))
++    with caplog.at_level("WARNING", logger="aegis.quota.devin"):
++        snap = devin.fetch_usage("devin", now=5.0)
++    assert snap.window("daily").percent == 4.0
++    assert "attempt 1" in caplog.text and "unreachable" in caplog.text
++
++
++def test_two_failed_screens_are_unreachable_and_logged(monkeypatch, caplog):
++    from aegis.quota import devin
++
++    monkeypatch.setattr(devin, "_screen", lambda bin, timeout: "nope")
++    with caplog.at_level("WARNING", logger="aegis.quota.devin"):
++        with pytest.raises(QuotaError) as e:
++            devin.fetch_usage("devin", now=5.0)
++    assert e.value.kind == "unreachable"
++    assert caplog.text.count("attempt") == 2
+-- 
+2.56.1
+

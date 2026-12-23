@@ -1,0 +1,337 @@
+From dc299d70496f7156445b4fcbeae5a8fc24430e15 Mon Sep 17 00:00:00 2001
+From: Kiki <kikialeglez@gmail.com>
+Date: Tue, 22 Dec 2026 20:42:19 -0500
+Subject: [PATCH 101/105] feat(local): devin plan quota read from the CLI's own
+ /usage screen
+
+---
+ src/aegis/quota/__init__.py |   3 +-
+ src/aegis/quota/devin.py    | 196 ++++++++++++++++++++++++++++++++++++
+ tests/test_quota_devin.py   |  93 +++++++++++++++++
+ 3 files changed, 291 insertions(+), 1 deletion(-)
+ create mode 100644 src/aegis/quota/devin.py
+ create mode 100644 tests/test_quota_devin.py
+
+diff --git a/src/aegis/quota/__init__.py b/src/aegis/quota/__init__.py
+index 7ce3c8a3..1531c077 100644
+--- a/src/aegis/quota/__init__.py
++++ b/src/aegis/quota/__init__.py
+@@ -45,12 +45,13 @@ from .core import (
+ )
+ from .codex import PROVIDER as CODEX
+ from .cursor import PROVIDER as CURSOR
++from .devin import PROVIDER as DEVIN
+ from .opencode import PROVIDER as OPENCODE_GO
+ from .projection import Projector, half_life
+ 
+ log = logging.getLogger("aegis.quota")
+ 
+-PROVIDERS: tuple[QuotaProvider, ...] = (CLAUDE, OPENCODE_GO, CURSOR, CODEX)
++PROVIDERS: tuple[QuotaProvider, ...] = (CLAUDE, OPENCODE_GO, CURSOR, CODEX, DEVIN)
+ TICK_S = 60.0
+ UNKNOWN_NOTE = "the installed harness has not reported this reading"
+ Publish = Callable[[str, list[dict]], None]
+diff --git a/src/aegis/quota/devin.py b/src/aegis/quota/devin.py
+new file mode 100644
+index 00000000..ed2e8eac
+--- /dev/null
++++ b/src/aegis/quota/devin.py
+@@ -0,0 +1,196 @@
++"""Devin plan quota, read from the installed CLI's own ``/usage`` screen.
++
++LOCAL PATCH, not for upstream. Devin publishes no usage over ACP and has no
++quota subcommand; its interactive TUI answers ``/usage`` with the daily and the
++weekly allowance and the extra-usage balance. aegis starts the installed
++``devin`` on a pseudo-terminal in an empty scratch directory, types ``/usage``
++and reads what the harness prints. No model is called, and no token, key or
++credential file is read or copied: Devin owns the login (CONSTITUTION.md,
++HARNESS-2), and the reading is the installed harness's own (HARNESS-1).
++
++The screen is text, so this is the one provider that depends on wording:
++``Daily ... N% used · resets in 6h 22m``. A screen that does not match is an
++``unreachable`` reading, never a zero.
++"""
++
++from __future__ import annotations
++
++import fcntl
++import math
++import os
++import pty
++import re
++import select
++import shutil
++import signal
++import struct
++import tempfile
++import termios
++import time
++from datetime import datetime, timedelta, timezone
++
++from .core import (
++    QuotaError,
++    QuotaProvider,
++    QuotaSnapshot,
++    QuotaWindow,
++    _severity,
++    boot_clock,
++)
++
++DAY_S = 86400
++WEEK_S = 7 * DAY_S
++# The TUI takes a variable few seconds to draw its prompt; this bounds the wait.
++BOOT_S = 20.0
++# After /usage is typed, the screen is up within seconds; one retry after RETRY_S.
++READ_S = 20.0
++RETRY_S = 8.0
++PROMPT = "Ask Devin"
++ROWS, COLS = 50, 140
++
++_ANSI = re.compile(
++    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[=>]"
++)
++_WINDOW = re.compile(
++    r"(Daily|Weekly)\b[^\n]*?(\d+(?:\.\d+)?)\s*%\s*used\s*·\s*resets in\s*([0-9dhm ]+)",
++    re.IGNORECASE,
++)
++_BALANCE = re.compile(r"Extra usage balance\s*(\$\s*[0-9][0-9,]*(?:\.[0-9]+)?)")
++_PART = re.compile(r"(\d+)\s*([dhm])")
++_UNIT_S = {"d": DAY_S, "h": 3600, "m": 60}
++_KIND = {"daily": ("daily", DAY_S), "weekly": ("weekly", WEEK_S)}
++
++
++def parse_duration(text: str) -> float | None:
++    """``6h 22m`` or ``4d 6h`` in seconds; None when no part is found."""
++    parts = _PART.findall(text)
++    if not parts:
++        return None
++    return float(sum(int(n) * _UNIT_S[u] for n, u in parts))
++
++
++def parse_usage(raw: str, *, now: float, wall: datetime | None = None) -> QuotaSnapshot:
++    """Windows from the ``/usage`` screen text, ANSI escapes and all."""
++    wall = wall or datetime.now(timezone.utc)
++    text = _ANSI.sub(" ", raw)
++    windows: dict[str, QuotaWindow] = {}
++    for label, pct, reset in _WINDOW.findall(text):
++        kind, span = _KIND[label.lower()]
++        percent = float(pct)
++        left = parse_duration(reset)
++        if kind in windows or not math.isfinite(percent) or not 0 <= percent <= 100:
++            continue
++        windows[kind] = QuotaWindow(
++            kind,
++            percent,
++            _severity(percent, None),
++            None if left is None else wall + timedelta(seconds=left),
++            True,
++            float(span),
++        )
++    if not windows:
++        raise QuotaError("unreachable")
++    balance = _BALANCE.search(text)
++    source = "devin /usage"
++    if balance:
++        source += f" · extra balance {re.sub(r'\s+', '', balance.group(1))}"
++    ordered = tuple(windows[k] for k in ("daily", "weekly") if k in windows)
++    return QuotaSnapshot(ordered, now, source=source)
++
++
++def _complete(buf: bytes) -> bool:
++    """Both windows are on the screen."""
++    text = _ANSI.sub(" ", buf.decode(errors="replace"))
++    return {m[0].lower() for m in _WINDOW.findall(text)} >= {"daily", "weekly"}
++
++
++def _type_usage(fd: int) -> None:
++    os.write(fd, b"/usage")
++    time.sleep(0.8)
++    os.write(fd, b"\r")
++
++
++def _screen(bin: str, timeout: float) -> str:
++    """Run the TUI on a pty, type ``/usage``, return what it drew."""
++    with tempfile.TemporaryDirectory(prefix="aegis-devin-quota-") as scratch:
++        pid, fd = pty.fork()
++        if pid == 0:  # child: the installed harness
++            os.chdir(scratch)
++            os.environ["TERM"] = "xterm-256color"
++            os.execvp(bin, [bin, "--respect-workspace-trust", "false"])
++        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
++        buf = b""
++        sent_at: float | None = None
++        retried = False
++        start = time.monotonic()
++        try:
++            while time.monotonic() - start < timeout:
++                ready, _, _ = select.select([fd], [], [], 0.3)
++                if ready:
++                    try:
++                        chunk = os.read(fd, 65536)
++                    except OSError:
++                        break
++                    buf += chunk
++                    # Terminal queries the TUI waits on; one reply each.
++                    if b"\x1b[6n" in chunk:
++                        os.write(fd, b"\x1b[1;1R")
++                    if b"\x1b[c" in chunk or b"\x1b[0c" in chunk:
++                        os.write(fd, b"\x1b[?1;2c")
++                now = time.monotonic()
++                if sent_at is None:
++                    if PROMPT.encode() in buf or now - start > BOOT_S:
++                        _type_usage(fd)
++                        sent_at = now
++                elif _complete(buf):
++                    time.sleep(1.0)  # the balance line lands just after
++                    ready, _, _ = select.select([fd], [], [], 0)
++                    if ready:
++                        try:
++                            buf += os.read(fd, 65536)
++                        except OSError:
++                            pass
++                    break
++                elif not retried and now - sent_at > RETRY_S:
++                    _type_usage(fd)
++                    retried = True
++        finally:
++            for sig in (signal.SIGTERM, signal.SIGKILL):
++                try:
++                    os.kill(pid, sig)
++                    os.waitpid(pid, 0)
++                    break
++                except (ProcessLookupError, ChildProcessError):
++                    break
++            os.close(fd)
++    return buf.decode(errors="replace")
++
++
++def read_token() -> str | None:
++    """A probe executable, not a credential: Devin owns its login."""
++    return shutil.which("devin")
++
++
++def fetch_usage(
++    bin: str, *, timeout: float = BOOT_S + READ_S, now: float | None = None
++) -> QuotaSnapshot:
++    try:
++        raw = _screen(bin, timeout)
++    except OSError:
++        raise QuotaError("unreachable") from None
++    return parse_usage(raw, now=boot_clock() if now is None else now)
++
++
++PROVIDER = QuotaProvider(
++    name="devin",
++    label="Devin",
++    harness="devin",
++    bar_windows=(("daily", "Daily"), ("weekly", "Weekly")),
++    fetch=fetch_usage,
++    read_token=read_token,
++    window_spans={"daily": DAY_S, "weekly": WEEK_S},
++    # A whole TUI boots for each reading: ask rarely.
++    poll_s=900,
++    turn_floor_s=300,
++    available=lambda: shutil.which("devin") is not None,
++)
+diff --git a/tests/test_quota_devin.py b/tests/test_quota_devin.py
+new file mode 100644
+index 00000000..5a0f6f6a
+--- /dev/null
++++ b/tests/test_quota_devin.py
+@@ -0,0 +1,93 @@
++"""Devin's plan quota, read from the installed CLI's own /usage screen."""
++
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++
++import pytest
++
++from aegis.quota import PROVIDERS
++from aegis.quota.core import QuotaError
++from aegis.quota.devin import PROVIDER, parse_duration, parse_usage
++
++# What the TUI wrote to a pty after "/usage": cursor moves, spinner frames and
++# the screen text with escape codes in between.
++RAW = (
++    "\x1b[2K\x1b[1G⠈⠉ \r\x1b[3A\x1b[1m Usage\x1b[0m\r\n"
++    " \x1b[38;5;245mDaily\x1b[0m   \x1b[32m■\x1b[0m ■■■■■■■■■■■■■■■■■■■ "
++    "\x1b[1m4% used\x1b[0m · resets in 6h 22m \r\n"
++    " Weekly  ■■■■■■■■■■■■■■■■■■■■ 1% used · resets in 4d 6h \r\n"
++    " Extra usage balance  $60.20\r\n\r\n No usage yet in this session. \r\n"
++)
++NOW = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
++
++
++def test_the_provider_is_registered_for_the_devin_harness():
++    assert PROVIDER in PROVIDERS and PROVIDER.harness == "devin"
++    assert [k for k, _ in PROVIDER.bar_windows] == ["daily", "weekly"]
++    assert PROVIDER.window_spans == {"daily": 86400, "weekly": 604800}
++
++
++def test_usage_text_becomes_a_daily_and_a_weekly_window():
++    snap = parse_usage(RAW, now=1.0, wall=NOW)
++    daily, weekly = snap.window("daily"), snap.window("weekly")
++    assert (daily.percent, weekly.percent) == (4.0, 1.0)
++    assert daily.resets_at == NOW + timedelta(hours=6, minutes=22)
++    assert weekly.resets_at == NOW + timedelta(days=4, hours=6)
++    assert daily.span_s == 86400 and weekly.span_s == 604800
++    assert snap.source == "devin /usage · extra balance $60.20"
++
++
++def test_the_extra_balance_is_optional():
++    text = "Daily ■■ 10% used · resets in 1h\nWeekly ■■ 2% used · resets in 2d\n"
++    assert parse_usage(text, now=1.0, wall=NOW).source == "devin /usage"
++
++
++@pytest.mark.parametrize(
++    "text, seconds",
++    [
++        ("6h 22m", 6 * 3600 + 22 * 60),
++        ("4d 6h", 4 * 86400 + 6 * 3600),
++        ("45m", 45 * 60),
++        ("2d", 2 * 86400),
++        ("1d 2h 3m", 86400 + 2 * 3600 + 3 * 60),
++    ],
++)
++def test_durations(text, seconds):
++    assert parse_duration(text) == seconds
++
++
++def test_a_screen_without_the_windows_is_unreachable_not_zero():
++    with pytest.raises(QuotaError) as e:
++        parse_usage("Usage\n No usage yet\n", now=1.0, wall=NOW)
++    assert e.value.kind == "unreachable"
++
++
++def test_an_out_of_range_percent_is_dropped():
++    text = "Daily ■ 140% used · resets in 1h\nWeekly ■ 2% used · resets in 2d\n"
++    snap = parse_usage(text, now=1.0, wall=NOW)
++    assert snap.window("daily") is None and snap.window("weekly").percent == 2.0
++
++
++def test_fetch_types_usage_on_a_pty_and_reads_the_screen(tmp_path):
++    fake = tmp_path / "devin"
++    fake.write_text(
++        "#!/usr/bin/env python3\n"
++        "import sys\n"
++        "print('Ask Devin to build features', flush=True)\n"
++        "line = sys.stdin.readline()\n"
++        "assert line.strip() == '/usage', line\n"
++        "print(' Daily  ■■ 7% used · resets in 3h 5m')\n"
++        "print(' Weekly ■■ 2% used · resets in 5d 1h')\n"
++        "print(' Extra usage balance  $12.50', flush=True)\n"
++        "sys.stdin.readline()\n"
++    )
++    fake.chmod(0o755)
++    from aegis.quota.devin import fetch_usage
++
++    snap = fetch_usage(str(fake), timeout=20, now=5.0)
++    assert [(w.kind, w.percent) for w in snap.windows] == [
++        ("daily", 7.0),
++        ("weekly", 2.0),
++    ]
++    assert snap.source == "devin /usage · extra balance $12.50"
+-- 
+2.56.1
+

@@ -1,0 +1,23 @@
+# Ejemplo SANEADO de .aegis.yaml (sin claves). Copia a la raíz de tu proyecto y ajusta.
+default_agent: opus
+agents:
+  opus:
+    harness: claude-code
+    effort: high
+    permission: full
+    model: opus
+  free:
+    harness: opencode
+    effort: high
+    permission: full
+    models:
+    - opencode/glm-5.3-flash-free
+    - openrouter/openrouter/free
+queues:
+  general:
+    agent: opus
+  light:
+    agent: free
+# Para el parche 0001/0101: harness devin (necesita `devin auth login` hecho a mano).
+#  dev:
+#    harness: devin
