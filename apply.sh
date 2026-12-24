@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Aplica los parches de patches/ sobre un checkout de aegis. Idempotente.
-#   ./apply.sh [--dir RUTA_CHECKOUT] [--check] [--prune] [--status] [--build]
+#   ./apply.sh [--dir RUTA_CHECKOUT] [--check] [--prune] [--status] [--build] [--skip LISTA]
 #   (sin flags)  aplica en orden los parches que falten, con `git am --3way`
 #   --check      no toca nada: dice qué parche está aplicado, falta o no encaja
 #   --prune      lista los parches cuyo PR (en su .meta) ya está mergeado: bórralos de la rama
 #   --status     como --check, y además muestra la versión de aegis instalada y la base del checkout
+#   --skip LISTA omite parches por número: `--skip 0101-0105,0300` (rangos y números separados por comas).
+#                Sirve para construir un wheel común sin los parches personales de un servidor.
 #   --build      aplica lo que falte y construye un wheel 2.22.0+empresa.<fecha> en DIR/dist/
 #                (EMPRESA_DATE=AAAAMMDD fija la fecha; necesita `uv`). No sube nada ni toca pyproject.toml
 #                al terminar. Un mismo wheel debe instalarse en todos los servidores (enlace trusted).
@@ -14,7 +16,7 @@
 # Requisitos: git, un checkout limpio de aegis, user.name/user.email de git configurados.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-DIR="$PWD"; CHECK=0; PRUNE=0; STATUS=0; BUILD=0; DEPTH="${APPLY_DEPTH:-600}"
+DIR="$PWD"; CHECK=0; PRUNE=0; STATUS=0; BUILD=0; SKIP=''; DEPTH="${APPLY_DEPTH:-600}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift;;
@@ -22,13 +24,24 @@ while [ $# -gt 0 ]; do
     --prune) PRUNE=1;;
     --status) STATUS=1; CHECK=1;;
     --build) BUILD=1;;
-    -h|--help) sed -n 2,16p "$0"; exit 0;;
+    --skip) SKIP="$2"; shift;;
+    -h|--help) sed -n 2,18p "$0"; exit 0;;
     *) echo "argumento desconocido: $1" >&2; exit 2;;
   esac
   shift
 done
 mapfile -t PATCHES < <(cd "$HERE/patches" && ls *.patch 2>/dev/null | sort)
 [ "${#PATCHES[@]}" -gt 0 ] || { echo "no hay parches en $HERE/patches" >&2; exit 2; }
+
+skipped() {  # $1 = nombre del parche; ¿su número cae en --skip?
+  [ -n "$SKIP" ] || return 1
+  n=$((10#${1%%-*})); IFS=, read -ra items <<< "$SKIP"
+  for it in "${items[@]}"; do
+    lo=$((10#${it%-*})); hi=$((10#${it#*-}))
+    [ "$n" -ge "$lo" ] && [ "$n" -le "$hi" ] && return 0
+  done
+  return 1
+}
 
 meta() { sed -n "s/^$2=//p" "$HERE/patches/${1%.patch}.meta" 2>/dev/null | head -1; }
 
@@ -62,6 +75,7 @@ git -C "$DIR" log -p -n "$DEPTH" --no-merges 2>/dev/null | git patch-id --stable
 
 applied=0; todo=0; done_=0
 for p in "${PATCHES[@]}"; do
+  if skipped "$p"; then echo "[omitido] $p"; continue; fi
   pid=$(git patch-id --stable < "$HERE/patches/$p" | cut -d' ' -f1)
   if grep -qx "$pid" "$PRESENT"; then
     echo "[ya aplicado] $p"; applied=$((applied+1)); continue
