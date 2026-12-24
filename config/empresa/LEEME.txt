@@ -8,3 +8,9 @@ Lánzalo desde una terminal normal, NO desde una sesión de aegis (el reinicio l
 Hazlo a la vez que en el otro equipo (lesli-Latitude-5400): un 2.22.0 y esta versión no mantienen el enlace.
 Si algo falla, el script vuelve solo a la versión anterior (copia en ~/aegis-backup-*).
 No pulses «Update» en la web de aegis después: bajaría la versión de PyPI sobre esta.
+
+Otro wheel (p. ej. el que construye `apply.sh --build`, con todos los parches):
+  ./instalar-aegis-propio.sh --wheel RUTA/aegis_harness-<versión>-py3-none-any.whl --sha256 <sha256sum del wheel> --dry-run
+La versión esperada se deduce del nombre del fichero. El wheel se construye UNA vez y se copia a los dos
+servidores por scp (nunca a git). Si en un equipo está puesto el instalador local de Devin
+(local/devin/aegis-devin-patch.sh), ejecuta antes `aegis-devin-patch.sh revert` (sin --restart).

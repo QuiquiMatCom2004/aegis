@@ -10,7 +10,7 @@
 #   instalar-aegis-propio.sh --root ~/proyecto --unit aegis --port 8742 --restart-cmd 'sudo systemctl restart aegis'
 #
 # Opciones:
-#   --wheel RUTA        wheel a instalar (por defecto el que está junto al script)
+#   --wheel RUTA        wheel a instalar (por defecto el que está junto al script); exige --sha256 y deduce la versión del nombre
 #   --sha256 HEX        SHA-256 esperado del wheel (por defecto el publicado en el plan)
 #   --root RUTA         raíz con .aegis.yaml y .aegis/state (se detecta del `aegis serve` de tu usuario)
 #   --port N            puerto del servidor (se detecta; si no, 8742)
@@ -23,6 +23,8 @@
 # (un servidor 2.22.0 y otro con este wheel no mantienen el enlace «trusted»: too_old / does not grant trusted).
 set -uo pipefail
 
+# Wheel por defecto (el publicado con este script). Con --wheel RUTA --sha256 HEX se instala otro:
+# la versión esperada se saca del nombre del fichero (aegis_harness-<versión>-py3-none-any.whl).
 VERSION_ESPERADA="2.22.0+empresa.20261219"
 WHEEL_NOMBRE="aegis_harness-2.22.0+empresa.20261219-py3-none-any.whl"
 AQUI="$(cd "$(dirname "$0")" && pwd)"
@@ -31,11 +33,12 @@ else WHEEL_DEFECTO="$(cd "$AQUI/.." && pwd)/archivo/aegis-build/$WHEEL_NOMBRE"; 
 SHA_DEFECTO="85e34ec8b03ec12e0ecea2e33c0c5387cef6c8c5eb00782d140ebabd97cd6b1b"
 
 wheel="$WHEEL_DEFECTO"; sha="$SHA_DEFECTO"; root=""; port=""; unit=""
+wheel_dado=0; sha_dado=0
 restart_cmd=""; yes=0; dry=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --wheel) wheel="$2"; shift 2;;
-    --sha256) sha="$2"; shift 2;;
+    --wheel) wheel="$2"; wheel_dado=1; shift 2;;
+    --sha256) sha="$2"; sha_dado=1; shift 2;;
     --root) root="$2"; shift 2;;
     --port) port="$2"; shift 2;;
     --unit) unit="$2"; shift 2;;
@@ -48,6 +51,16 @@ while [ $# -gt 0 ]; do
 done
 paso() { printf '\n== %s\n' "$*"; }
 falla() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+# Un wheel distinto del de por defecto exige su SHA-256 explícito y fija la versión esperada.
+if [ "$wheel_dado" = 1 ]; then
+  [ "$sha_dado" = 1 ] || falla "con --wheel hay que pasar también --sha256 del wheel (sha256sum fichero.whl)"
+  wheel="$(readlink -f "$wheel")"
+  nombre="$(basename "$wheel")"
+  case "$nombre" in
+    aegis_harness-*-py3-none-any.whl) VERSION_ESPERADA="${nombre#aegis_harness-}"; VERSION_ESPERADA="${VERSION_ESPERADA%-py3-none-any.whl}";;
+    *) falla "el nombre del wheel no es aegis_harness-<versión>-py3-none-any.whl: $nombre";;
+  esac
+fi
 export PATH="$HOME/.local/bin:$PATH"
 
 # Autodetección: el `aegis serve` de ESTE usuario (otros usuarios pueden tener el suyo).
